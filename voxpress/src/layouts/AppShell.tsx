@@ -4,17 +4,18 @@ import { Toaster } from 'sonner';
 import { Sidebar } from '@/components/Sidebar/Sidebar';
 import { TweaksPanel } from '@/components/TweaksPanel/TweaksPanel';
 import s from './AppShell.module.css';
+import { AuthGate } from '@/features/auth/Auth';
 
 export function AppShell() {
   return (
-    <div className={s.shell}>
+    <AuthGate><div className={s.shell}>
       <Sidebar />
       <main className={s.main}>
         <Outlet />
       </main>
       <TweaksPanel />
       <Toaster position="bottom-right" />
-    </div>
+    </div></AuthGate>
   );
 }
 

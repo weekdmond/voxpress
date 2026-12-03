@@ -13,6 +13,7 @@ from sqlalchemy.engine import make_url
 
 from voxpress.config import settings
 from voxpress.db import engine
+from voxpress.tenancy import event_channel
 
 TaskEventKind = Literal["create", "update", "remove"]
 TASK_EVENTS_CHANNEL = "task_events"
@@ -46,13 +47,14 @@ async def publish_task_event(kind: TaskEventKind, task_id: UUID | str) -> None:
     async with engine.begin() as conn:
         await conn.execute(
             text("select pg_notify(:channel, :payload)"),
-            {"channel": TASK_EVENTS_CHANNEL, "payload": payload},
+            {"channel": event_channel(), "payload": payload},
         )
 
 
 async def listen_task_events() -> AsyncIterator[TaskEvent]:
     queue: asyncio.Queue[TaskEvent | None] = asyncio.Queue(maxsize=512)
     conn = await asyncpg.connect(**_asyncpg_connect_args())
+    channel = event_channel()
 
     def _listener(_: asyncpg.Connection, __: int, ___: str, payload: str) -> None:
         try:
@@ -62,7 +64,7 @@ async def listen_task_events() -> AsyncIterator[TaskEvent]:
         except Exception:
             return
 
-    await conn.add_listener(TASK_EVENTS_CHANNEL, _listener)
+    await conn.add_listener(channel, _listener)
     try:
         while True:
             event = await queue.get()
@@ -70,5 +72,5 @@ async def listen_task_events() -> AsyncIterator[TaskEvent]:
                 break
             yield event
     finally:
-        await conn.remove_listener(TASK_EVENTS_CHANNEL, _listener)
+        await conn.remove_listener(channel, _listener)
         await conn.close()

@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from voxpress.config import settings
-from voxpress.creator_refresh import scheduler as creator_refresh_scheduler
+from voxpress.creator_refresh import CreatorRefreshScheduler
+from voxpress.auth import active_tenants, prune_auth_history
+from voxpress.tenancy import tenant_scope, require_tenant
 from voxpress.db import session_scope
 from voxpress.models import Creator, SettingEntry, Task
 from voxpress.pipeline import runner
@@ -120,7 +122,9 @@ async def _cancel_if_creator_stopped(task_id: UUID) -> None:
     raise CreatorStoppedDuringRun(detail)
 
 
-async def _advance(task_id: UUID, lease_owner: str, *, stage: str, progress: int, detail: str) -> None:
+async def _advance(
+    task_id: UUID, lease_owner: str, *, stage: str, progress: int, detail: str
+) -> None:
     ok = await queue_next_stage(
         task_id,
         lease_owner=lease_owner,
@@ -274,9 +278,7 @@ async def _process_correct(task_id: UUID, lease_owner: str) -> None:
         provider="dashscope",
         model=str(result.get("corrector_model") or corrector_model),
         detail=(
-            f"纠错完成 · {len(corrections)} 处修正"
-            if status == "ok"
-            else "纠错跳过 · 已降级原稿"
+            f"纠错完成 · {len(corrections)} 处修正" if status == "ok" else "纠错跳过 · 已降级原稿"
         ),
         error=None if status in {"ok", "skipped"} else "已降级使用原始逐字稿",
         input_tokens=int(usage.get("input_tokens") or 0),
@@ -290,9 +292,7 @@ async def _process_correct(task_id: UUID, lease_owner: str) -> None:
         stage="organize",
         progress=72,
         detail=(
-            f"纠错完成 · {len(corrections)} 处修正"
-            if status == "ok"
-            else "纠错跳过 · 已降级原稿"
+            f"纠错完成 · {len(corrections)} 处修正" if status == "ok" else "纠错跳过 · 已降级原稿"
         ),
     )
 
@@ -384,23 +384,47 @@ async def _run_claimed_task(stage: str, task_id: UUID, lease_owner: str) -> None
         await mark_task_failed(task_id, lease_owner=lease_owner, error=str(exc))
 
 
-async def _stage_loop(spec: StageSpec, *, worker_name: str, stop: asyncio.Event) -> None:
+async def _run_with_origin(stage, claimed):
+    with tenant_scope(require_tenant(), claimed.origin_request_id):
+        await _run_claimed_task(stage, claimed.id, claimed.lease_owner)
+
+
+async def _stage_loop(
+    spec: StageSpec,
+    *,
+    worker_name: str,
+    stop: asyncio.Event,
+    capacity: asyncio.Semaphore | None = None,
+) -> None:
     active: set[asyncio.Task] = set()
     resolver = StageConcurrencyResolver()
     while not stop.is_set():
         limit = await resolver.get(spec.name, spec.concurrency)
         while not stop.is_set() and len(active) < limit:
-            claimed = await claim_next_task(spec.name, worker_name=worker_name)
+            if capacity is not None:
+                if capacity.locked():
+                    break
+                await capacity.acquire()
+            try:
+                claimed = await claim_next_task(spec.name, worker_name=worker_name)
+            except BaseException:
+                if capacity is not None:
+                    capacity.release()
+                raise
             if claimed is None:
+                if capacity is not None:
+                    capacity.release()
                 break
             task = asyncio.create_task(
-                _run_claimed_task(spec.name, claimed.id, claimed.lease_owner),
+                _run_with_origin(spec.name, claimed),
                 name=f"{spec.name}:{claimed.id}",
             )
             active.add(task)
 
             def _done(t: asyncio.Task) -> None:
                 active.discard(t)
+                if capacity is not None:
+                    capacity.release()
 
             task.add_done_callback(_done)
         try:
@@ -411,6 +435,26 @@ async def _stage_loop(spec: StageSpec, *, worker_name: str, stop: asyncio.Event)
         await asyncio.gather(*active, return_exceptions=True)
 
 
+async def _run_tenant_worker(tenant, stop, specs, capacities):
+    with tenant_scope(tenant):
+        scheduler = CreatorRefreshScheduler()
+        await scheduler.start()
+        try:
+            async with asyncio.TaskGroup() as group:
+                for spec in specs:
+                    group.create_task(
+                        _stage_loop(
+                            spec,
+                            worker_name=f"worker:{tenant.id.hex}:{spec.name}",
+                            stop=stop,
+                            capacity=capacities[spec.name],
+                        )
+                    )
+                await stop.wait()
+        finally:
+            await scheduler.stop()
+
+
 async def run_worker() -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -418,7 +462,6 @@ async def run_worker() -> None:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
 
-    await creator_refresh_scheduler.start()
     specs = [
         StageSpec(name="download", concurrency=settings.download_concurrency),
         StageSpec(name="transcribe", concurrency=settings.transcribe_concurrency),
@@ -426,17 +469,44 @@ async def run_worker() -> None:
         StageSpec(name="organize", concurrency=settings.organize_concurrency),
         StageSpec(name="save", concurrency=settings.save_concurrency),
     ]
+    capacities = {spec.name: asyncio.Semaphore(spec.concurrency) for spec in specs}
+    running = {}
+    last_prune = 0.0
     try:
-        async with asyncio.TaskGroup() as tg:
-            for spec in specs:
-                tg.create_task(_stage_loop(spec, worker_name=f"worker:{spec.name}", stop=stop))
-            await stop.wait()
+        while not stop.is_set():
+            tenants = {tenant.id: tenant for tenant in await active_tenants()}
+            for user_id, (event, task) in list(running.items()):
+                if user_id not in tenants:
+                    event.set()
+                if task.done():
+                    if not task.cancelled() and task.exception():
+                        logger.error("Workspace worker exited: %s: %s", user_id, task.exception())
+                    del running[user_id]
+            for user_id, tenant in tenants.items():
+                if user_id not in running:
+                    event = asyncio.Event()
+                    task = asyncio.create_task(
+                        _run_tenant_worker(tenant, event, specs, capacities),
+                        name=f"workspace:{user_id}",
+                    )
+                    running[user_id] = (event, task)
+            if time.monotonic() - last_prune > 3600:
+                await prune_auth_history()
+                last_prune = time.monotonic()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                pass
     finally:
-        await creator_refresh_scheduler.stop()
+        for event, _ in running.values():
+            event.set()
+        await asyncio.gather(*(task for _, task in running.values()), return_exceptions=True)
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s"
+    )
     asyncio.run(run_worker())
 
 

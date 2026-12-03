@@ -1,4 +1,6 @@
 const BASE = import.meta.env.VITE_API_BASE || '';
+let csrfToken = '';
+export function setCsrfToken(value: string) { csrfToken = value; }
 
 export class ApiError extends Error {
   code: string;
@@ -13,6 +15,7 @@ export class ApiError extends Error {
 }
 
 function validationMessage(detail: unknown): string | null {
+  if (typeof detail === 'string') return detail;
   if (!Array.isArray(detail)) return null;
   const first = detail[0];
   if (!first || typeof first !== 'object') return null;
@@ -28,14 +31,21 @@ function validationMessage(detail: unknown): string | null {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers || {});
   const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
+  if (csrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(init?.method || 'GET')) {
+    headers.set('x-csrf-token', csrfToken);
+  }
   if (!isFormData && init?.body != null && !headers.has('content-type')) {
     headers.set('content-type', 'application/json');
   }
   const res = await fetch(`${BASE}${path}`, {
     ...init,
     headers,
+    credentials: 'include',
   });
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      window.dispatchEvent(new Event('speechfolio:unauthorized'));
+    }
     let code = 'unknown_error';
     let message = `${res.status} ${res.statusText}`;
     let detail: unknown;
@@ -54,6 +64,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError({ code, message, status: res.status, detail });
   }
+  if (res.status === 204) return undefined as T;
   const ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) return (await res.json()) as T;
   return (await res.text()) as unknown as T;

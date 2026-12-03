@@ -8,6 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from voxpress.config import settings as app_settings
 from voxpress.db import session_scope
 from voxpress.models import SettingEntry
+from voxpress.tenancy import current_tenant
+
+
+def _legacy_default(name: str):
+    # Environment credentials are only used by the one-time legacy adoption CLI.
+    # An authenticated account must explicitly configure its own credentials.
+    return getattr(app_settings, name) if current_tenant() is None else None
 from voxpress.prompts import (
     DEFAULT_BACKGROUND_NOTES_TEMPLATE,
     DEFAULT_ORGANIZER_TEMPLATE,
@@ -100,7 +107,7 @@ def build_dashscope_runtime_settings(
 ) -> DashScopeRuntimeSettings:
     raw = dict(value or {})
     return DashScopeRuntimeSettings(
-        api_key=_coalesce_str(raw.get("api_key"), app_settings.dashscope_api_key),
+        api_key=_coalesce_str(raw.get("api_key"), _legacy_default('dashscope_api_key')),
         base_url=_coalesce_str(raw.get("base_url"), app_settings.dashscope_compatible_base_url),
     )
 
@@ -109,15 +116,15 @@ def build_oss_runtime_settings(
     value: Mapping[str, Any] | None,
 ) -> OssRuntimeSettings:
     raw = dict(value or {})
-    region = _coalesce_str(raw.get("region"), app_settings.oss_region)
-    raw_endpoint = _coalesce_str(raw.get("endpoint"), app_settings.oss_endpoint)
+    region = _coalesce_str(raw.get("region"), _legacy_default('oss_region'))
+    raw_endpoint = _coalesce_str(raw.get("endpoint"), _legacy_default('oss_endpoint'))
     return OssRuntimeSettings(
         region=region,
         endpoint=_normalize_oss_endpoint(endpoint=raw_endpoint, region=region),
-        bucket=_coalesce_str(raw.get("bucket"), app_settings.oss_bucket),
-        access_key_id=_coalesce_str(raw.get("access_key_id"), app_settings.oss_access_key_id),
+        bucket=_coalesce_str(raw.get("bucket"), _legacy_default('oss_bucket')),
+        access_key_id=_coalesce_str(raw.get("access_key_id"), _legacy_default('oss_access_key_id')),
         access_key_secret=_coalesce_str(
-            raw.get("access_key_secret"), app_settings.oss_access_key_secret
+            raw.get("access_key_secret"), _legacy_default('oss_access_key_secret')
         ),
         sign_expires_sec=app_settings.oss_sign_expires_sec,
     )

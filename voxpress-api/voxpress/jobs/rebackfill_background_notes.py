@@ -53,6 +53,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Accepted for CLI clarity; dry-run is the default.")
     parser.add_argument("--apply", action="store_true", help="Write rebuilt background_notes back to the database.")
     parser.add_argument("--backup", help="Required with --apply. JSONL file used to back up current values.")
+    parser.add_argument("--username", required=True, help="Account workspace to operate on")
     return parser.parse_args()
 
 
@@ -287,8 +288,18 @@ async def _run(args: argparse.Namespace) -> int:
     return 0 if not any(result.error for result in results) else 1
 
 
+async def _run_for_account(args) -> int:
+    from voxpress.auth import active_tenants
+    from voxpress.tenancy import tenant_scope
+    tenant = next((t for t in await active_tenants() if t.username == args.username.lower()), None)
+    if tenant is None:
+        raise SystemExit("Active account not found")
+    with tenant_scope(tenant):
+        return await _run(args)
+
+
 def main() -> None:
-    raise SystemExit(asyncio.run(_run(_parse_args())))
+    raise SystemExit(asyncio.run(_run_for_account(_parse_args())))
 
 
 if __name__ == "__main__":

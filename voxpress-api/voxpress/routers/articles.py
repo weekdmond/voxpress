@@ -126,7 +126,7 @@ async def _array_facets(
 
 
 def _share_dir() -> Path:
-    path = settings.audio_dir.parent / "shares"
+    path = settings.tenant_audio_dir.parent / "shares"
     path.mkdir(parents=True, exist_ok=True)
     return path
 

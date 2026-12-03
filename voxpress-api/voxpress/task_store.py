@@ -43,6 +43,7 @@ class ClaimedTask:
     id: UUID
     stage: str
     lease_owner: str
+    origin_request_id: UUID | None = None
 
 
 @dataclass(slots=True)
@@ -370,7 +371,8 @@ async def claim_next_task(stage: str, *, worker_name: str) -> ClaimedTask | None
         task.attempt_count += 1
         task.updated_at = now
         task.error = None
-        claimed = ClaimedTask(id=task.id, stage=task.stage, lease_owner=lease_owner)
+        claimed = ClaimedTask(id=task.id, stage=task.stage, lease_owner=lease_owner,
+                              origin_request_id=task.origin_request_id)
     await emit_task_update(claimed.id)
     return claimed
 

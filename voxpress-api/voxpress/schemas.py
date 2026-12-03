@@ -63,6 +63,9 @@ class CreatorOut(BaseModel):
     processing_stop_reason: str | None = None
     is_stopped: bool = False
     imported_at: datetime
+    imported_by_user_id: UUID | None = None
+    import_request_id: UUID | None = None
+    import_method: str = 'unknown'
 
     @classmethod
     def from_model(cls, c, article_count: int = 0) -> CreatorOut:
@@ -87,6 +90,9 @@ class CreatorOut(BaseModel):
             processing_stop_reason=getattr(c, "processing_stop_reason", None),
             is_stopped=processing_stopped_at is not None,
             imported_at=c.imported_at,
+            imported_by_user_id=getattr(c,'imported_by_user_id',None),
+            import_request_id=getattr(c,'import_request_id',None),
+            import_method=getattr(c,'import_method','unknown'),
         )
 
 

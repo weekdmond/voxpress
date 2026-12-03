@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8787
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    auth_cookie_secure: bool = True
+    auth_session_hours: int = Field(default=12, ge=1, le=168)
+    auth_idle_minutes: int = Field(default=60, ge=5, le=1440)
     dashscope_api_key: str | None = None
     dashscope_compatible_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     dashscope_default_llm_model: str = "qwen3.6-plus"
@@ -66,6 +69,16 @@ class Settings(BaseSettings):
     # "stub" = hardcoded placeholder pipeline (default, safe)
     # "real" = f2 Douyin API + direct media download + DashScope ASR + DashScope Qwen
     pipeline: Literal["stub", "real"] = "stub"
+
+    @property
+    def tenant_audio_dir(self) -> Path:
+        from voxpress.tenancy import tenant_media_path
+        return tenant_media_path(self.audio_dir)
+
+    @property
+    def tenant_video_dir(self) -> Path:
+        from voxpress.tenancy import tenant_media_path
+        return tenant_media_path(self.video_dir)
 
     @property
     def cors_origins_list(self) -> list[str]:

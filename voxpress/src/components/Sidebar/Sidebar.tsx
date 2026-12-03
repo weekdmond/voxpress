@@ -39,6 +39,7 @@ export function Sidebar() {
     { to: '/tasks', label: '任务', icon: 'swap' },
     { to: '/articles', label: '文章', icon: 'doc' },
     { to: '/settings', label: '设置', icon: 'cog' },
+    { to: '/account', label: '我的账号', icon: 'users' },
   ];
 
   const status = useSseStatus();

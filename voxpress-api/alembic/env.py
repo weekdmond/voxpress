@@ -1,7 +1,7 @@
 import asyncio
 from logging.config import fileConfig
 
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -50,10 +50,26 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
-
-    with context.begin_transaction():
-        context.run_migrations()
+    has_users = connection.execute(text("SELECT to_regclass('public.app_users')")).scalar()
+    ids = (
+        connection.execute(text("SELECT id FROM public.app_users ORDER BY created_at"))
+        .scalars()
+        .all()
+        if has_users
+        else []
+    )
+    schemas = [f"tenant_{user_id.hex}" for user_id in ids] or ["public"]
+    connection.commit()
+    for schema in schemas:
+        connection.execute(
+            text("SELECT set_config('search_path', :path, false)"), {"path": f'"{schema}", public'}
+        )
+        connection.commit()
+        context.configure(
+            connection=connection, target_metadata=target_metadata, version_table_schema=schema
+        )
+        with context.begin_transaction():
+            context.run_migrations()
 
 
 async def run_async_migrations() -> None:

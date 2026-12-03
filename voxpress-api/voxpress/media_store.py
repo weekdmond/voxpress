@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 import oss2
+from voxpress.tenancy import current_user_id, object_key_prefix
 
 from voxpress.runtime_settings import (
     OssRuntimeSettings,
@@ -147,7 +148,7 @@ class OssMediaStore:
         host = (parsed.hostname or "unknown").lower()
         digest = hashlib.sha256(source_url.encode("utf-8")).hexdigest()
         suffix = _suffix_for_remote(source_url)
-        object_key = f"douyin/images/{host}/{digest}{suffix}"
+        object_key = f"{object_key_prefix()}douyin/images/{host}/{digest}{suffix}"
         exists = await asyncio.to_thread(bucket.object_exists, object_key)
         if exists:
             return object_key
@@ -162,7 +163,7 @@ class OssMediaStore:
         content_type = (res.headers.get("content-type") or "image/jpeg").split(";", 1)[0]
         if not suffix:
             suffix = _suffix_for_remote(source_url, content_type)
-            object_key = f"douyin/images/{host}/{digest}{suffix}"
+            object_key = f"{object_key_prefix()}douyin/images/{host}/{digest}{suffix}"
         headers = {
             "Content-Type": content_type,
             "Cache-Control": "private, max-age=31536000, immutable",
@@ -173,12 +174,23 @@ class OssMediaStore:
 
 def video_object_key(video_id: str, path: Path, *, platform: str = "douyin") -> str:
     suffix = path.suffix.lower() or ".mp4"
-    return f"{platform}/videos/{video_id}{suffix}"
+    return f"{object_key_prefix()}{platform}/videos/{video_id}{suffix}"
 
 
 def audio_object_key(video_id: str, path: Path, *, platform: str = "douyin") -> str:
     suffix = path.suffix.lower() or ".m4a"
-    return f"{platform}/audio/{video_id}{suffix}"
+    return f"{object_key_prefix()}{platform}/audio/{video_id}{suffix}"
 
 
-media_store = OssMediaStore()
+class TenantMediaStore:
+    def __init__(self):
+        self._stores = {}
+
+    def __getattr__(self, name):
+        owner = current_user_id()
+        if owner not in self._stores:
+            self._stores[owner] = OssMediaStore()
+        return getattr(self._stores[owner], name)
+
+
+media_store = TenantMediaStore()

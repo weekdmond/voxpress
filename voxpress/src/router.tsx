@@ -7,6 +7,7 @@ import { ArticlePage } from './pages/Article';
 import { ImportPage } from './pages/Import';
 import { SettingsPage } from './pages/Settings';
 import { TasksPage } from './pages/Tasks';
+import { AccountPage } from './pages/Account';
 
 export const router = createBrowserRouter([
   {
@@ -20,6 +21,7 @@ export const router = createBrowserRouter([
       { path: 'tasks', element: <TasksPage /> },
       { path: 'import/:creatorId', element: <ImportPage /> },
       { path: 'settings', element: <SettingsPage /> },
+      { path: 'account', element: <AccountPage /> },
     ],
   },
 ]);

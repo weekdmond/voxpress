@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from voxpress.db import Base
+from voxpress.tenancy import current_user_id, current_request_id
 
 # ─── creators ───────────────────────────────────────
 
@@ -52,6 +53,9 @@ class Creator(Base):
     imported_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    imported_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=current_user_id)
+    import_request_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=current_request_id)
+    import_method: Mapped[str] = mapped_column(Text, nullable=False, default='unknown', server_default='unknown')
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
@@ -178,13 +182,13 @@ class Transcript(Base):
             "idx_transcripts_raw_trgm",
             "raw_text",
             postgresql_using="gin",
-            postgresql_ops={"raw_text": "gin_trgm_ops"},
+            postgresql_ops={"raw_text": "public.gin_trgm_ops"},
         ),
         Index(
             "idx_transcripts_corrected_trgm",
             "corrected_text",
             postgresql_using="gin",
-            postgresql_ops={"corrected_text": "gin_trgm_ops"},
+            postgresql_ops={"corrected_text": "public.gin_trgm_ops"},
         ),
     )
 
@@ -235,6 +239,8 @@ class Task(Base):
     )
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
     title_guess: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    requested_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=current_user_id)
+    origin_request_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=current_request_id)
     creator_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("creators.id", ondelete="SET NULL")
     )

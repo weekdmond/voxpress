@@ -1,0 +1,45 @@
+# 独立账号运维
+
+## 访问与数据归属
+
+所有业务 API、文件下载、分享导出和实时事件均要求登录。分享链接只能由创建该文件的账号读取。管理员可以创建、启停账号；业务数据仍限定在自己的工作区内。没有公开注册入口。
+
+PostgreSQL 的 `public` 只放账号、会话、登录限流和操作审计；`tenant_<账号 UUID 去掉连字符>` 保存每个账号的全部业务表。业务会话每个事务使用 `SET LOCAL search_path`，不回退到 `public`。同一博主、视频可以由不同账号分别导入。后台任务和定时刷新使用对应账号的配置，服务器并发上限由所有账号共用。
+
+本地文件位于原媒体根目录下的 `tenants/<UUID>/audio`、`video`、`shares`；新 OSS 对象带 `tenants/<UUID>/` 前缀。原账号已有 OSS 对象保持原键，由原账号数据库记录引用。新账号不会继承旧 API Key、OSS 凭证或平台 Cookie。
+
+## 首次迁移
+
+1. 先停止自动部署定时器及 API/worker，备份整个数据库、本地媒体和当前部署。用 `pg_restore --file=/dev/null` 检查数据库备份可读。
+2. 安装新后端依赖，运行 `alembic upgrade head`，给旧数据增加可为空的导入归属字段。
+3. 通过 stdin 向 `python -m voxpress.accounts bootstrap --username auston --display-name Auston --password-stdin` 提供至少 12 位的初始密码。CLI 创建控制表、管理员，事务内移动原业务表和版本表；随后迁移本地媒体。原记录的历史操作者仍标记为未知。
+4. 发布新前端。API 使用 `--no-proxy-headers` 启动，保留真实传输对端；转发地址单独存储，不当作已验证身份。生产保持 `VOXPRESS_AUTH_COOKIE_SECURE=true`，CORS 仅允许实际前端域名。
+5. 验证未登录业务接口 401、健康检查 200、初始账号要求改密；核对迁移前后的记录数和内容校验值。确认后恢复 worker 和自动部署。
+
+密码使用 Argon2；数据库仅存会话令牌的 SHA-256。Cookie 为 Secure、HttpOnly、SameSite=Lax，最长 12 小时、闲置 60 分钟失效。修改密码或停用账号会撤销原会话。首次登录必须改密。
+
+## 常规操作
+
+- 创建用户：管理员登录「我的账号」页面，填写账号、显示名称和初始密码，私下告知本人。
+- 忘记密码：服务器进入后端目录，通过 stdin 运行 `.venv/bin/python -m voxpress.accounts reset-password --username <账号> --password-stdin`。这会撤销该账号所有会话并要求下次登录改密。
+- 数据迁移：`.venv/bin/alembic upgrade head` 自动遍历全部账号，包括停用账号。仅支持连接数据库执行迁移，不使用离线 SQL 脚本生成模式。
+- 批处理：历史回刷/重分类 CLI 必须传 `--username <账号>`。没有账号上下文的业务 SQLAlchemy 会话会拒绝执行。
+- 备份：备份整个数据库，不能只备份 `public`。同时保留媒体目录；OSS 对象不包含在 PostgreSQL 备份中。
+- 回滚：停止服务，恢复迁移前的完整数据库、媒体目录和旧代码；先在入口限制访问，不能直接把无登录保护的旧版本重新暴露公网。迁移后的新用户数据需先另行备份。
+
+## 操作审计与历史证据
+
+`public.audit_events` 记录写请求的账号、请求编号、路径、时间、结果、传输对端和转发地址。请求体、密码、Cookie、会话令牌与服务密钥不写入审计。普通账号只能读取自己的审计记录；运维可在数据库中调查匿名拒绝记录。记录保留 180 天。
+
+新建博主记录保存 `imported_by_user_id`、`import_request_id`、`import_method`；视频任务的 `requested_by_user_id`、`origin_request_id` 将发起请求关联到后续后台导入。旧数据只确认归入原管理员的工作区，不据此推断原导入者。
+
+2026-12-03 排查：原文档中的 App SSH 地址已过时。当前通过 DB 主机 `43.98.194.178` 跳转到 App 私网 `192.168.233.53`。已检查保留的 Nginx（包括压缩轮转）、系统日志以及 api.log / worker.log，没有找到 10 月 19 日对应的导入记录，无法确认来源 IP 或操作者。不能仅从账号名称、导入批次推断归属。
+
+## 测试
+
+离线测试默认不连接测试数据库。隔离/迁移集成测试仅允许专用数据库名含 `voxpress_auth_test_`，会清理该数据库的测试对象；禁止指向生产或开发业务数据库。
+
+```bash
+createdb voxpress_auth_test_local
+VOXPRESS_TEST_DATABASE=1 VOXPRESS_DB_URL=postgresql+asyncpg://localhost/voxpress_auth_test_local .venv/bin/python -m pytest -q -m 'not live'
+```

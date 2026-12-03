@@ -10,13 +10,13 @@
 
 ## 0. 当前生产实际拓扑（速查）
 
-> 本节是**线上现状速查**，与下面 §1–§9 描述的"目标方案"不完全一致。接手或排查时**先看本节**对齐事实，再查具体步骤。最近一次校对：2026-05-05。
+> 本节是**线上现状速查**，与下面 §1–§9 描述的"目标方案"不完全一致。接手或排查时**先看本节**对齐事实，再查具体步骤。主机与账号最近一次校对：2026-12-03；公网负载均衡细节仍需控制台核对。
 
 ### 0.1 主机清单
 
 | 角色 | hostname | 公网 EIP | 内网 IP | ssh-relay 入口 |
 |---|---|---|---|---|
-| App（API + Worker + Nginx + Dashboard 静态） | `speechfolio`（曾用 `voxpress-20260423`） | `47.237.81.215` | `192.168.233.81` | `ssh-relay 47.237.81.215` |
+| App（API + Worker + Nginx + Dashboard 静态） | `speechfolio`（曾用 `voxpress-20260423`） | 未核实，使用 DB 跳转 | `192.168.233.53` | 见 RUNBOOK 顶部 SSH 配置 |
 | PG（PostgreSQL 16） | `postgres-20260424` | `43.98.194.178` | `192.168.233.52` | `ssh-relay 43.98.194.178` |
 | 公网入口 | 阿里云 SLB（实例 ID 待补） | — | — | 阿里云控制台 |
 
@@ -24,9 +24,11 @@
 
 历史 EIP（已下线但 App 机 nginx `server_name` 仍残留）：`43.98.200.159`、`43.98.204.138`。维护时可清掉。
 
+账号与数据隔离现已按每人独立工作区实现；迁移和运维见 [独立账号运维](docs/accounts-operations.md)。
+
 ### 0.2 关键路径与服务
 
-**App 机（`47.237.81.215`）**：
+**App 机（`192.168.233.53`，经 DB 主机跳转）**：
 
 - 代码：`/home/work/app/voxpress-api`（**注意**：不是 §6.1 模板里的 `/home/voxpress/voxpress-api`，运行账号是 `work`）
 - 环境：`/home/work/app/voxpress-api/.env`（auto-generated，文件头有时间戳注释）
@@ -356,7 +358,7 @@ Group=voxpress
 WorkingDirectory=/home/voxpress/voxpress-api
 EnvironmentFile=/home/voxpress/voxpress-api/.env
 ExecStart=/home/voxpress/voxpress-api/.venv/bin/uvicorn voxpress.main:app \
-          --host 127.0.0.1 --port 8787 --proxy-headers --log-level info
+          --host 127.0.0.1 --port 8787 --no-proxy-headers --log-level info
 Restart=always
 RestartSec=5
 StandardOutput=append:/var/voxpress/logs/api.log

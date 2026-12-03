@@ -10,7 +10,7 @@ const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
 export function subscribeTasks(onEvent: (e: TaskStreamEvent) => void): () => void {
   if (USE_MOCK) return subscribeTasksMock(onEvent);
-  const es = new EventSource(`${SSE_BASE}/api/tasks/stream`);
+  const es = new EventSource(`${SSE_BASE}/api/tasks/stream`, { withCredentials: true });
   const mk = (type: 'update' | 'create' | 'remove') => (ev: MessageEvent) => {
     try {
       onEvent({ type, task: JSON.parse(ev.data) } as TaskStreamEvent);

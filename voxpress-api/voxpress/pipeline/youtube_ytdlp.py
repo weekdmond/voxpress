@@ -67,7 +67,7 @@ class YouTubeVideoInfo:
 class YouTubeExtractor(Extractor):
     async def extract(self, url: str) -> ExtractorResult:
         video = await probe_video(url)
-        audio_path = settings.audio_dir / f"{video.id}.m4a"
+        audio_path = settings.tenant_audio_dir / f"{video.id}.m4a"
         return _extractor_result_from_video(video, audio_path=audio_path)
 
 
@@ -362,9 +362,9 @@ def _fetch_transcript_sync(
 
     info = resolve_youtube_url(url)
     video_id = info.external_id or "youtube"
-    settings.audio_dir.mkdir(parents=True, exist_ok=True)
-    subtitle_template = str(settings.audio_dir / f"youtube_{video_id}.%(ext)s")
-    for existing in settings.audio_dir.glob(f"youtube_{video_id}.*"):
+    settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
+    subtitle_template = str(settings.tenant_audio_dir / f"youtube_{video_id}.%(ext)s")
+    for existing in settings.tenant_audio_dir.glob(f"youtube_{video_id}.*"):
         try:
             existing.unlink()
         except OSError:
@@ -388,7 +388,7 @@ def _fetch_transcript_sync(
             except Exception as exc:  # noqa: BLE001
                 raise YouTubeTranscriptError(f"YouTube 字幕读取失败:{str(exc)[:200]}") from exc
 
-    candidates = sorted(settings.audio_dir.glob(f"youtube_{video_id}.*"))
+    candidates = sorted(settings.tenant_audio_dir.glob(f"youtube_{video_id}.*"))
     for candidate in candidates:
         if candidate.suffix == ".json3":
             result = _parse_json3(candidate)
@@ -408,11 +408,11 @@ def _extract_audio_sync(
 ) -> ExtractorResult:
     import yt_dlp
 
-    settings.audio_dir.mkdir(parents=True, exist_ok=True)
-    settings.video_dir.mkdir(parents=True, exist_ok=True)
+    settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
+    settings.tenant_video_dir.mkdir(parents=True, exist_ok=True)
     info = resolve_youtube_url(url)
     external_id = info.external_id or "%(id)s"
-    out_template = str(settings.video_dir / f"youtube_{external_id}.%(ext)s")
+    out_template = str(settings.tenant_video_dir / f"youtube_{external_id}.%(ext)s")
     with _youtube_cookie_opts(cookie_text) as cookie_opts:
         opts = {
             **_base_ytdlp_opts(proxy_url),
@@ -434,14 +434,14 @@ def _extract_audio_sync(
     if not isinstance(raw, dict):
         raise YouTubeExtractError("YouTube 音频下载返回空元数据")
     video = _video_from_info(raw)
-    downloaded = settings.video_dir / f"youtube_{video.external_id}.m4a"
-    audio_path = settings.audio_dir / f"{video.id}.m4a"
+    downloaded = settings.tenant_video_dir / f"youtube_{video.external_id}.m4a"
+    audio_path = settings.tenant_audio_dir / f"{video.id}.m4a"
     if downloaded.exists():
         if audio_path.exists():
             audio_path.unlink()
         downloaded.replace(audio_path)
     elif not audio_path.exists():
-        matches = list(settings.video_dir.glob(f"youtube_{video.external_id}.*"))
+        matches = list(settings.tenant_video_dir.glob(f"youtube_{video.external_id}.*"))
         if matches:
             matches[0].replace(audio_path)
     return _extractor_result_from_video(video, audio_path=audio_path)

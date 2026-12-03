@@ -235,15 +235,15 @@ class TaskRunner:
         if local_audio is not None:
             return local_audio
 
-        app_settings.audio_dir.mkdir(parents=True, exist_ok=True)
-        audio_path = app_settings.audio_dir / f"{ctx.video.id}.m4a"
+        app_settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
+        audio_path = app_settings.tenant_audio_dir / f"{ctx.video.id}.m4a"
         if ctx.video.audio_object_key and await media_store.is_enabled():
             await media_store.download_file(ctx.video.audio_object_key, path=audio_path)
             return audio_path
 
         if ctx.video.media_object_key and await media_store.is_enabled():
-            app_settings.video_dir.mkdir(parents=True, exist_ok=True)
-            video_path = app_settings.video_dir / f"{ctx.video.id}.mp4"
+            app_settings.tenant_video_dir.mkdir(parents=True, exist_ok=True)
+            video_path = app_settings.tenant_video_dir / f"{ctx.video.id}.mp4"
             await media_store.download_file(ctx.video.media_object_key, path=video_path)
             from voxpress.pipeline.douyin_video import _extract_audio
 
@@ -553,11 +553,11 @@ class TaskRunner:
             return self._meta_from_cached_video(video=video, creator=creator, audio_path=local_audio)
 
         if video.audio_object_key and await media_store.is_enabled():
-            app_settings.audio_dir.mkdir(parents=True, exist_ok=True)
+            app_settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
             audio_suffix = (
                 video.audio_object_key.rsplit(".", 1)[-1] if "." in video.audio_object_key else "m4a"
             )
-            audio_path = app_settings.audio_dir / f"{video.id}.{audio_suffix}"
+            audio_path = app_settings.tenant_audio_dir / f"{video.id}.{audio_suffix}"
             try:
                 await media_store.download_file(video.audio_object_key, path=audio_path)
             except MediaStoreError as e:
@@ -577,8 +577,8 @@ class TaskRunner:
         )
 
     def _find_local_audio(self, video_id: str) -> Path | None:
-        app_settings.audio_dir.mkdir(parents=True, exist_ok=True)
-        for candidate in sorted(app_settings.audio_dir.glob(f"{video_id}.*")):
+        app_settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
+        for candidate in sorted(app_settings.tenant_audio_dir.glob(f"{video_id}.*")):
             if candidate.is_file():
                 return candidate
         return None
@@ -618,7 +618,7 @@ class TaskRunner:
 
     def _meta_from_video_context(self, ctx: VideoContext) -> ExtractorResult:
         audio_path = self._find_local_audio(ctx.video.id) or (
-            app_settings.audio_dir / f"{ctx.video.id}.m4a"
+            app_settings.tenant_audio_dir / f"{ctx.video.id}.m4a"
         )
         return self._meta_from_cached_video(video=ctx.video, creator=ctx.creator, audio_path=audio_path)
 
@@ -709,6 +709,7 @@ class TaskRunner:
             await s.flush()
             return existing
         c = Creator(
+            import_method="video",
             platform=meta.platform,
             external_id=meta.creator_external_id,
             handle=meta.creator_handle,

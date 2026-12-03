@@ -11,7 +11,7 @@ export function useSseStatus(): SseReadyState {
       return;
     }
     const base = import.meta.env.VITE_SSE_BASE || '';
-    const es = new EventSource(`${base}/api/tasks/stream`);
+    const es = new EventSource(`${base}/api/tasks/stream`, { withCredentials: true });
     const onOpen = () => setStatus('open');
     const onError = () => setStatus(es.readyState === EventSource.CONNECTING ? 'connecting' : 'closed');
     es.addEventListener('open', onOpen);

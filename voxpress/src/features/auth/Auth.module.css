@@ -1,0 +1,23 @@
+.screen { min-height: 100dvh; display: grid; place-items: center; padding: 32px 18px; background: var(--vp-bg, #f5f3ef); color: var(--vp-ink, #24211d); }
+.card { width: min(100%, 420px); padding: 36px; border: 1px solid var(--vp-line, #dedbd4); border-radius: 18px; background: var(--vp-surface, #fff); box-shadow: 0 16px 56px #33270c0a; }
+.brand { width: 180px; max-width: 80%; height: auto; display: block; margin: 0 auto 32px; }
+.form { display: grid; gap: 18px; }
+.form h1 { font-size: 25px; font-weight: 650; }
+.form h2 { font-size: 20px; font-weight: 650; }
+.form label { display: grid; gap: 7px; font-size: 14px; font-weight: 550; }
+.form input:not([type=checkbox]) { width: 100%; border: 1px solid #d9d5ce; border-radius: 8px; padding: 12px; background: #fff; color: #24211d; font: inherit; }
+.form input:focus { outline: 2px solid #9d7f5f; outline-offset: 2px; }
+.form small, .hint { color: var(--vp-ink-3, #77716a); font-size: 13px; line-height: 1.6; font-weight: 400; }
+.message { color: #8a431e; font-size: 13px; line-height: 1.6; }
+.primary, .secondary { border-radius: 8px; padding: 11px 18px; cursor: pointer; font: inherit; font-size: 14px; }
+.primary { border: 1px solid #292621; background: #292621; color: #fff; }
+.primary:disabled { opacity: .55; cursor: wait; }
+.secondary { background: transparent; border: 1px solid #d9d5ce; color: #4c463f; margin-top: 14px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 24px; align-items: start; }
+.panel { border: 1px solid var(--vp-line, #dedbd4); border-radius: 12px; padding: 24px; background: var(--vp-surface, #fff); }
+.panel h2 { margin-bottom: 16px; font-size: 18px; font-weight: 600; }
+.rows { display: grid; gap: 12px; }
+.row { display: flex; gap: 12px; align-items: center; justify-content: space-between; border-bottom: 1px solid #ece9e3; padding-bottom: 12px; font-size: 14px; overflow-wrap: anywhere; }
+.row small { display: block; margin-top: 5px; color: #77716a; font-size: 12px; }
+.wide { margin-top: 24px; }
+@media (max-width: 480px) { .card { padding: 26px 22px; } .panel { padding: 18px; } }

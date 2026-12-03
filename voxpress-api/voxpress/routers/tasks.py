@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import csv
 import io
 import json
@@ -13,6 +15,7 @@ from sqlalchemy import Text, case, cast, exists, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from voxpress.auth import session_is_valid
 from voxpress.db import get_session, session_scope
 from voxpress.errors import CreatorStopped, InvalidUrl, TaskNotFound
 from voxpress.models import Article, Creator, Task, TaskStageRun, Transcript, Video
@@ -711,22 +714,35 @@ async def stream_tasks(request: Request) -> EventSourceResponse:
                     "event": "task.update",
                     "data": json.dumps(payload, default=str, ensure_ascii=False),
                 }
-        async for ev in listen_task_events():
-            if await request.is_disconnected():
-                break
-            if ev.kind == "remove":
-                yield {
-                    "event": "task.remove",
-                    "data": json.dumps({"id": ev.task_id}, ensure_ascii=False),
-                }
-                continue
-            payload = await build_task_payload(ev.task_id)
-            if payload is None:
-                continue
-            yield {
-                "event": f"task.{ev.kind}",
-                "data": json.dumps(payload, default=str, ensure_ascii=False),
-            }
+        stream = listen_task_events()
+        pending = None
+        try:
+            while not await request.is_disconnected():
+                if not await session_is_valid(request.state.identity.token_hash):
+                    break
+                if pending is None:
+                    pending = asyncio.create_task(anext(stream))
+                done, _ = await asyncio.wait({pending}, timeout=20)
+                if not done:
+                    continue
+                try:
+                    ev = pending.result()
+                except StopAsyncIteration:
+                    break
+                pending = None
+                if not await session_is_valid(request.state.identity.token_hash):
+                    break
+                if ev.kind == "remove":
+                    yield {"event":"task.remove", "data":json.dumps({"id":ev.task_id})}
+                    continue
+                payload = await build_task_payload(ev.task_id)
+                if payload is not None:
+                    yield {"event":f"task.{ev.kind}", "data":json.dumps(payload,default=str,ensure_ascii=False)}
+        finally:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending,return_exceptions=True)
+            await stream.aclose()
 
     return EventSourceResponse(event_gen(), ping=20)
 

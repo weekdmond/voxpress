@@ -242,6 +242,7 @@ async def upsert_youtube_channel(s: AsyncSession, channel: YouTubeChannelInfo) -
         existing.recent_update_at = now
         return existing
     row = Creator(
+        import_method="youtube",
         platform="youtube",
         external_id=channel.channel_id,
         handle=channel.handle,

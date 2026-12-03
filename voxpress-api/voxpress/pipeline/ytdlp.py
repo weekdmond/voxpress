@@ -212,9 +212,9 @@ class YtDlpExtractor(Extractor):
     def _extract_sync(self, url: str) -> ExtractorResult:
         import yt_dlp
 
-        settings.audio_dir.mkdir(parents=True, exist_ok=True)
-        settings.video_dir.mkdir(parents=True, exist_ok=True)
-        out_template = str(settings.video_dir / "%(id)s.%(ext)s")
+        settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
+        settings.tenant_video_dir.mkdir(parents=True, exist_ok=True)
+        out_template = str(settings.tenant_video_dir / "%(id)s.%(ext)s")
 
         ydl_opts: dict[str, Any] = {
             "format": "best[ext=mp4]/best",
@@ -249,8 +249,8 @@ class YtDlpExtractor(Extractor):
             raise RuntimeError("yt-dlp returned no info")
 
         video_id = str(info.get("id") or info.get("display_id") or "")
-        raw_audio_path = settings.video_dir / f"{video_id}.m4a"
-        audio_path = settings.audio_dir / f"{video_id}.m4a"
+        raw_audio_path = settings.tenant_video_dir / f"{video_id}.m4a"
+        audio_path = settings.tenant_audio_dir / f"{video_id}.m4a"
         if raw_audio_path.exists():
             if audio_path.exists():
                 audio_path.unlink()
@@ -318,10 +318,10 @@ def _coerce_published_at(info: dict[str, Any]) -> str:
 def _find_downloaded_video_path(video_id: str) -> Path | None:
     preferred_suffixes = (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".flv")
     for suffix in preferred_suffixes:
-        candidate = settings.video_dir / f"{video_id}{suffix}"
+        candidate = settings.tenant_video_dir / f"{video_id}{suffix}"
         if candidate.exists():
             return candidate
-    for candidate in settings.video_dir.glob(f"{video_id}.*"):
+    for candidate in settings.tenant_video_dir.glob(f"{video_id}.*"):
         if candidate.suffix.lower() in {".m4a", ".part", ".ytdl"}:
             continue
         if candidate.is_file():

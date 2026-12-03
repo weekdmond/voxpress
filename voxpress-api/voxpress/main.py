@@ -9,6 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from voxpress import __version__
 from voxpress.config import settings
 from voxpress.errors import ApiError, api_error_handler
+from voxpress.auth_middleware import AuthenticationMiddleware
+from voxpress.routers import auth
 from voxpress.routers import (
     articles,
     creators,
@@ -32,6 +34,7 @@ async def lifespan(_: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(title="SpeechFolio API", version=__version__, lifespan=lifespan)
+    app.add_middleware(AuthenticationMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
@@ -40,6 +43,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.add_exception_handler(ApiError, api_error_handler)
+    app.include_router(auth.router)
     app.include_router(health.router)
     app.include_router(creators.router)
     app.include_router(videos.router)

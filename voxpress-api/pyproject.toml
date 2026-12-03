@@ -21,6 +21,7 @@ dependencies = [
   "playwright-stealth>=2.0.3",
   "patchright>=1.58.2",
   "oss2>=2.19.1",
+  "pwdlib[argon2]>=0.3",
 ]
 
 [dependency-groups]

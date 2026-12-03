@@ -1,5 +1,27 @@
 # Speechfolio / VoxPress 运维手册
 
+## 2026-12-03 当前访问与账号
+
+App 当前私网地址为 **192.168.233.53**。通过 DB 主机 **43.98.194.178** 跳转，旧 App 公网 IP 和 `.64`、`.81` 私网地址不再作为当前连接依据。以下旧拓扑章节保留为历史记录；访问与账号以本节、[独立账号运维](docs/accounts-operations.md) 为准。
+
+```sshconfig
+Host speechfolio-db
+  HostName 43.98.194.178
+  User work
+  IdentityFile ~/.ssh/tflyer-sg-inter-ssh-key-423.pem
+Host speechfolio-app
+  HostName 192.168.233.53
+  User work
+  IdentityFile ~/.ssh/tflyer-sg-inter-ssh-key-423.pem
+  ProxyJump speechfolio-db
+```
+
+使用 `ssh speechfolio-app` 访问 App，`ssh speechfolio-db` 访问数据库服务器。App Nginx 监听 8080，API 仅监听 127.0.0.1:8787；两项 systemd 服务及运行路径保持原样。完整数据库备份必须包含 `public` 和全部 `tenant_*` schema。
+
+登录、账号隔离、首次改密、会话撤销、操作审计和迁移步骤见上述账号运维文档。历史陌生导入未找到足够日志证据，不能认定具体操作者。
+
+## 旧部署记录（2026 年 4 月）
+
 生产环境的实况、配置与日常运维。配合 `DEPLOYMENT.md`(最初的部署方案)使用:前者是"打算怎么部",本手册是"实际部成了什么、日常怎么改"。
 
 ---

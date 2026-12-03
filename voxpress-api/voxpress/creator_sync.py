@@ -271,6 +271,7 @@ async def _upsert_creator(s: AsyncSession, c: ScrapedCreator) -> Creator:
         return existing
     row = Creator(
         platform="douyin",
+        import_method="profile",
         external_id=c.sec_uid,
         handle=c.handle,
         name=c.name,

@@ -91,6 +91,7 @@ build_and_sync_frontend() {
 install_backend_deps() {
   log "install backend deps"
   as_work "$BACKEND_RUNTIME_VENV/bin/pip" install -q -e "$BACKEND_DIR"
+  as_work bash -lc "cd '$BACKEND_DIR' && .venv/bin/python -c 'import asyncio; from voxpress.auth import ensure_control_schema; asyncio.run(ensure_control_schema())'"
   log "run migrations"
   as_work bash -lc "cd '$BACKEND_DIR' && .venv/bin/alembic upgrade head"
 }
@@ -119,6 +120,8 @@ main() {
   as_work git -C "$SOURCE_ROOT" clean -fd
 
   build_and_sync_frontend
+  # Keep old workers from reading schemas while code and migrations change.
+  systemctl stop voxpress-worker voxpress-api
   sync_backend
   install_backend_deps
   write_deploy_info

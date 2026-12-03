@@ -65,11 +65,11 @@ class DouyinWebExtractor(Extractor):
         if not media_urls:
             raise RuntimeError("抖音返回了视频详情，但没有可用的播放地址。")
 
-        settings.video_dir.mkdir(parents=True, exist_ok=True)
-        settings.audio_dir.mkdir(parents=True, exist_ok=True)
+        settings.tenant_video_dir.mkdir(parents=True, exist_ok=True)
+        settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
 
-        video_path = settings.video_dir / f"{video_id}.mp4"
-        audio_path = settings.audio_dir / f"{video_id}.m4a"
+        video_path = settings.tenant_video_dir / f"{video_id}.mp4"
+        audio_path = settings.tenant_audio_dir / f"{video_id}.m4a"
 
         await _download_video(media_urls, video_path, self.cookie_text)
         await _extract_audio(video_path, audio_path)
