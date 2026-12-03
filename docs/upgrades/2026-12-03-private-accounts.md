@@ -2,7 +2,7 @@
 
 ## Status
 
-In Progress
+Completed
 
 ## Context
 
@@ -35,9 +35,13 @@ Public control tables: app_users, auth_sessions, auth_login_limits, audit_events
 - 140 offline and PostgreSQL integration tests passed (one live-service test excluded).
 - Integration coverage includes concurrent pooled connections, reads/writes/settings, duplicate external IDs, empty new accounts, local exports, real PostgreSQL notifications, worker attribution, CSRF, login throttling, expiry, session revocation, and legacy/future migration rehearsal.
 - Frontend production build passed. Browser checks covered login, required password change, account creation/disablement, logout and mobile layout. Fixed 204 response parsing found during the browser check.
-- Production backup and controlled deployment in progress; final data-integrity verification will be recorded below.
+- Production deployed with the existing six creators, 3,056 videos, 1,632 articles, 1,958 tasks, 1,633 transcripts and 14,986 transcript segments. Every pre-existing business column matched its pre-migration SHA-256; only settings bootstrap values, migration versions and new provenance columns changed.
+- Public verification: health 200; creators, articles, settings, task SSE, exports and anonymous import denied with 401. Owner login succeeded, initial password change enforced, existing service configuration preserved, and logout revoked the session. Nginx serves the SPA at `/openapi.json`; it exposes no API schema.
+- Browser verification also covered switching accounts across tabs: the previous account's form values and administrator controls disappear.
+- Pre-migration database backup: `/var/backups/voxpress-maintenance/before-private-accounts-20261203.dump` on the DB host, 14 MiB, SHA-256 `f3f9b6eb47c12439ed95bc94ba44b7f9c0e4f1311b3283249220ccb6c06a39ee`; validated with pg_restore. Runtime and local media backup: `/home/work/maintenance/private-accounts-20261203/` on the App host.
+- Checked retained Nginx rotations, journald, api.log and worker.log. No corresponding October 19 import records were found, so the historical actor remains unknown.
 
-## Open Questions
+## Handoff
 
-- Historical requests on October 19 may predate retained application logs. Attribution must remain unknown unless independent evidence is found.
+- Historical attribution remains unknown unless independent evidence is found.
 - Initial account credentials are delivered through a private local file, with a required password change on first login.

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, ApiError, setCsrfToken } from '@/lib/api';
 import s from './Auth.module.css';
@@ -122,7 +122,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
     finally { setBusy(false); }
   }
   if (loading) return <div className={s.screen} role="status">正在连接你的工作区…</div>;
-  if (user && !user.must_change_password) return <>{children}</>;
+  if (user && !user.must_change_password) return <Fragment key={user.id}>{children}</Fragment>;
   return <main className={s.screen}><div className={s.card}>
     <img className={s.brand} src="/brand/speechfolio-wordmark-light.png" alt="SpeechFolio" />
     {user ? <><PasswordForm required />{error && <p role="alert" className={s.message}>{error}</p>}<button className={s.secondary} onClick={() => void logout()}>退出登录</button></> : <form className={s.form} onSubmit={submit}>

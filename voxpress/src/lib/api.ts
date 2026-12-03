@@ -29,6 +29,7 @@ function validationMessage(detail: unknown): string | null {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const requestSession = csrfToken;
   const headers = new Headers(init?.headers || {});
   const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
   if (csrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(init?.method || 'GET')) {
@@ -43,7 +44,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     credentials: 'include',
   });
   if (!res.ok) {
-    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+    if (res.status === 401 && requestSession === csrfToken && !path.startsWith('/api/auth/')) {
       window.dispatchEvent(new Event('speechfolio:unauthorized'));
     }
     let code = 'unknown_error';
