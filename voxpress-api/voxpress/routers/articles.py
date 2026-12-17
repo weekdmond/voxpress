@@ -515,7 +515,7 @@ async def list_articles(
         videos = (await s.scalars(select(Video).where(Video.id.in_(video_ids)))).all()
         cost_rows = (
             await s.execute(
-                select(Task.article_id, Task.cost_cny)
+                select(Task.article_id, Task.cost_cny, Task.cost_pending)
                 .where(Task.article_id.in_(article_ids), Task.status == "done")
                 .order_by(Task.article_id, Task.finished_at.desc().nulls_last())
                 .distinct(Task.article_id)
@@ -525,7 +525,7 @@ async def list_articles(
         videos = []
         cost_rows = []
     video_map = {video.id: video for video in videos}
-    cost_map = {aid: float(cost or 0) for aid, cost in cost_rows}
+    cost_map = {aid: (float(cost or 0), pending) for aid, cost, pending in cost_rows}
     total = await s.scalar(total_stmt)
     return Page(
         items=[
@@ -534,7 +534,8 @@ async def list_articles(
                     "latest_task_id": latest_task_map.get(a.id),
                     "cover_url": video_map[a.video_id].cover_url if a.video_id in video_map else None,
                     "duration_sec": video_map[a.video_id].duration_sec if a.video_id in video_map else 0,
-                    "cost_cny": cost_map.get(a.id, 0.0),
+                    "cost_cny": cost_map.get(a.id, (0.0, False))[0],
+                    "cost_pending": cost_map.get(a.id, (0.0, False))[1],
                 }
             )
             for a in items

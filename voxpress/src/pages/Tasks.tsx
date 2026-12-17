@@ -9,7 +9,7 @@ import { TaskCover } from '@/components/Task/TaskCover';
 import { TaskDrawer } from '@/components/Task/TaskDrawer';
 import { useCrossPageSelection } from '@/hooks/useCrossPageSelection';
 import { api } from '@/lib/api';
-import { formatDateTime, formatDuration, formatRelative } from '@/lib/format';
+import { formatCost, formatDateTime, formatDuration, formatRelative } from '@/lib/format';
 import { subscribeTasks } from '@/lib/sse';
 import type {
   Page as ApiPage,
@@ -81,11 +81,6 @@ function fmtTokens(n: number): string {
   if (n >= 10000) return `${(n / 10000).toFixed(1)}w`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
-}
-
-function fmtCost(n: number | null | undefined): string {
-  if (n == null || n === 0) return '¥0.000';
-  return `¥${n.toFixed(3)}`;
 }
 
 function fmtElapsed(ms: number | null | undefined): string {
@@ -520,6 +515,7 @@ export function TasksPage() {
   const selectedHint = useMemo(() => {
     const sel = selection.selectedItems;
     const failedN = sel.filter((t) => t.status === 'failed').length;
+    if (sel.some((t) => t.cost_pending)) return '含待核费用，暂无法估算重跑成本';
     const estCost = sel.reduce((a, t) => a + (t.cost_cny ?? 0), 0) * 0.6;
     return `预计消耗 ¥${estCost.toFixed(2)}${failedN ? ` · ${failedN} 条失败将从断点续跑` : ''}`;
   }, [selection.selectedItems]);
@@ -611,10 +607,10 @@ export function TasksPage() {
             {isSystem
               ? systemSummary?.today_processed_items ?? '—'
               : summary
-                ? `¥${summary.today_cost_cny.toFixed(2)}`
+                ? formatCost(summary.today_cost_cny, summary.today_cost_pending, 2)
                 : '—'}
           </b>
-          <span className={s.statDelta}>{isSystem ? '今日累计更新' : 'DashScope 计费'}</span>
+          <span className={s.statDelta}>{isSystem ? '今日累计更新' : summary?.today_cost_pending ? '含待核费用' : 'DashScope 估算'}</span>
         </div>
         <div className={s.stat}>
           <span className={s.statKey}>{isSystem ? '失败来源' : 'Token 消耗'}</span>
@@ -837,7 +833,7 @@ export function TasksPage() {
                       </div>
                       <TaskChainBar stage={t.stage} status={t.status} />
                       <div className={s.costCell}>
-                        <b>{fmtCost(t.cost_cny)}</b>
+                        <b>{formatCost(t.cost_cny, t.cost_pending)}</b>
                         <span className={s.costSub}>
                           {t.status === 'running' || t.status === 'queued' ? (
                             t.status === 'running' ? '进行中' : '排队中'

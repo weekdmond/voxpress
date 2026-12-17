@@ -84,3 +84,8 @@ export function firstGrapheme(s: string): string {
   const stripped = s.replace(/^@/, '');
   return Array.from(stripped)[0] ?? '?';
 }
+
+export function formatCost(amount?: number | null, pending = false, digits = 3): string {
+  if (!amount && pending) return '待核';
+  return `¥${(amount ?? 0).toFixed(digits)}${pending ? ' + 待核' : ''}`;
+}

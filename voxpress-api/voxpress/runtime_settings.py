@@ -9,12 +9,6 @@ from voxpress.config import settings as app_settings
 from voxpress.db import session_scope
 from voxpress.models import SettingEntry
 from voxpress.tenancy import current_tenant
-
-
-def _legacy_default(name: str):
-    # Environment credentials are only used by the one-time legacy adoption CLI.
-    # An authenticated account must explicitly configure its own credentials.
-    return getattr(app_settings, name) if current_tenant() is None else None
 from voxpress.prompts import (
     DEFAULT_BACKGROUND_NOTES_TEMPLATE,
     DEFAULT_ORGANIZER_TEMPLATE,
@@ -25,6 +19,12 @@ from voxpress.topic_taxonomy import (
     normalize_taxonomy_nodes,
     topic_paths,
 )
+
+
+def _legacy_default(name: str):
+    # Environment credentials are only used by the one-time legacy adoption CLI.
+    # An authenticated account must explicitly configure its own credentials.
+    return getattr(app_settings, name) if current_tenant() is None else None
 
 
 def _clean_str(value: Any) -> str:

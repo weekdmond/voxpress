@@ -102,12 +102,17 @@
 
 ### 已在本地验证
 
-2026-12-17，提交 `dee8a7e` 已合入本地 `main`，尚未部署。详见[修复记录](upgrades/2026-12-17-task-export-and-origin.md)。
+2026-12-17，提交 `dee8a7e` 已合入本地 `main`，尚未部署。详见[任务导出及来源检查](upgrades/2026-12-17-task-export-and-origin.md)和[图片下载、Worker 与费用统计](upgrades/2026-12-17-worker-leases-media-and-costs.md)。
 
 | 原编号 | 已完成 | 验证证据 |
 | --- | --- | --- |
 | P0-1 · 任务 CSV | 导出与列表共用筛选和排序。最新重跑成功后，原失败任务也计为成功 | [数据库回归](../voxpress-api/tests/test_accounts_isolation.py)对比 10 组条件下的分页结果、导出顺序、任务 ID 和状态 |
 | P0 · 写请求来源 | 除登录外，写请求要求有效会话、唯一可信 Origin 和匹配的 CSRF 令牌 | [中间件测试](../voxpress-api/tests/test_auth_middleware.py)覆盖缺失、空值、重复和不可信来源，账号测试核对改密、注销和撤销 |
+| P0 / P1-1 · 图片代理 | 代理与 OSS 缓存共用地址检查、禁止跟随上游重定向、限制 8 MiB 和 12 秒 | [安全回归](../voxpress-api/tests/test_remote_image.py)覆盖非公网解析、重定向、流式超限和正常缓存 |
+| P0 / P1-2 · Worker | 分阶段限次，租约失效后禁止旧 Worker 提交结果。保存与清理同事务 | [任务回归](../voxpress-api/tests/test_worker_leases.py)覆盖五阶段、重领、超限、迟到写入和失败回滚 |
+| P0 · 租户隔离 | 相同文章和任务 ID 仍分别导出，其他账号无法下载或回写分享包 | [账号隔离](../voxpress-api/tests/test_accounts_isolation.py)与[带历史任务的迁移演练](../voxpress-api/tests/test_accounts_migration.py)通过 |
+| P1 · 费用 | 保留重试用量，主动重跑分任务统计，缺价待核，直接读取字幕免 ASR | [定价测试](../voxpress-api/tests/test_task_metrics.py)及 Worker 回归核对阶段、任务、文章列表、汇总及 CSV |
+| 工程检查 · Ruff | 调整运行设置模块的导入位置 | 后端全库 Ruff 检查通过 |
 
 ### 待处理与待补证据
 
@@ -116,11 +121,9 @@
 | 优先级 / 原编号 | 位置与问题 | 完成证据 |
 | --- | --- | --- |
 | P0 / P1-5 | [运维记录](../RUNBOOK.md)中的 App 主机身份变化 | 发版前从可信控制面核对实例、网卡、安全组与主机密钥，记录结论。未核验时不向该主机部署 |
-| P0 / P1-1 | [媒体代理](../voxpress-api/voxpress/routers/media.py)和[图片缓存](../voxpress-api/voxpress/media_store.py)自动跟随重定向、读取无上限 | 两条路径统一限制目标和响应体，默认关闭重定向。测试覆盖非许可目的地、超限响应及正常图片 |
-| P0 / 部分完成 | [租户隔离](../voxpress-api/tests/test_accounts_isolation.py)和[迁移](../voxpress-api/tests/test_accounts_migration.py)已在一次性 PostgreSQL 16 库通过，普通离线运行仍会跳过 | 发布前复跑两套测试，补跨账号回写拒绝。实现本地导入后再验同名文件、重试、下载和事件隔离 |
-| P0 / P1-2 | [任务领取](../voxpress-api/voxpress/task_store.py)在每阶段累加 `attempt_count`，[Worker](../voxpress-api/voxpress/worker.py)分段执行 | 正常五阶段能完成。同阶段超限停止，切换阶段单独计数。旧租约不能提交业务结果、清理新产物或重复推进任务 |
+| P0 / 本地导入 | 导入功能尚待实现 | 交付后用两个账号分别导入同名文件，验证重试、下载、回写与事件隔离。发布前复跑一次性数据库测试 |
 | P1 / 外部精修 | [分享对话框](../voxpress/src/components/ClaudeShare/ClaudeShareDialog.tsx)的提示词仍要求外部直接下载和回写，链接本身没有访问权限 | 改为返回候选稿，由登录用户核对后提交。验收时确认不向外部提供登录凭证，其他账号不能下载或回写 |
-| P1 / 新增 | [阶段重启](../voxpress-api/voxpress/task_store.py)会重置用量，[未知价格](../voxpress-api/voxpress/task_metrics.py)可能记零 | 首次报价前建立按订单的对账记录，分开统计重试、主动重跑和免 ASR 导入。未知成本标待核 |
+| P1 / 订单对账 | 任务费用按用量和配置单价估算，供应商账单仍待核对 | 首次报价前按订单记录重试、主动重跑和免 ASR 导入，核对待核费用及人工成本 |
 | P1 / P1-3 | [模型调用](../voxpress-api/voxpress/pipeline/dashscope.py)的瞬态失败处理不一致 | 瞬态错误有总次数与时间上限，永久错误及时终止。纠错、通用请求和质量重写不会叠加失控 |
 | P1 / 原 Phase 1 | [来源刷新](../voxpress-api/voxpress/creator_sync.py)可能因单个平台凭证异常提前返回 | 按租户、平台和凭证暂停并提示恢复。连续两轮验证其他平台、租户和本地队列不受影响 |
 | P1 / P0-4 | [文章列表](../voxpress/src/pages/Articles.tsx)批量删除吞错 | 复用批量接口，区分已删除、缺失与整批失败。涉及书稿引用时先展示影响 |
@@ -134,6 +137,7 @@
 | --- | --- | --- |
 | 2026-12-15 | 旧版离线基线 | 后端 129 通过、12 跳过。前端类型检查与构建通过。Ruff 有 2 项 E402 |
 | 2026-12-17 | `dee8a7e`，一次性 PostgreSQL 16，显式排除真实模型 | 后端 152 通过、0 跳过、1 项未选中。修改的 Python 文件通过 Ruff，全库仍有 `runtime_settings.py` 两项 E402 |
+| 2026-12-17 | 图片代理、租约、租户隔离、费用、Ruff，一次性 PostgreSQL 16 | 后端 186 通过、0 跳过、1 项真实服务测试未选中。全库 Ruff、前端类型检查与构建通过 |
 
 ## 5. 每单复盘与继续投入的依据
 

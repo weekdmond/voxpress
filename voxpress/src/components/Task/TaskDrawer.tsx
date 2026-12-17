@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Icon } from '@/components/primitives';
 import { api } from '@/lib/api';
-import { formatDuration, formatRelative } from '@/lib/format';
+import { formatCost, formatDuration, formatRelative } from '@/lib/format';
 import type { TaskDetail, TaskStage, TaskStageRun, TaskTriggerKind } from '@/types/api';
 import s from './TaskDrawer.module.css';
 
@@ -83,7 +83,7 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
   }, [onClose]);
 
   const t = data;
-  const totalCost = t?.cost_cny ?? 0;
+  const costLabel = formatCost(t?.cost_cny, t?.cost_pending);
   const totalTokens = t?.total_tokens ?? 0;
   const elapsed = t?.elapsed_ms ?? null;
   const canCancel = t && (t.status === 'running' || t.status === 'queued');
@@ -120,7 +120,7 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
                       在 <b>{t.stage}</b> 阶段失败
                     </div>
                     <div className={s.rerunSub}>
-                      已消耗 ¥{totalCost.toFixed(3)} · {t.error ? t.error.slice(0, 60) : ''}
+                      已消耗 {costLabel} · {t.error ? t.error.slice(0, 60) : ''}
                     </div>
                   </div>
                   {t.available_rerun_modes?.full ? (
@@ -147,7 +147,7 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
                   <div className={s.rerunInfo}>
                     <div className={s.rerunTitle}>重新生成文章</div>
                     <div className={s.rerunSub}>
-                      将覆盖现有文章 · 预计消耗 ¥{totalCost.toFixed(3)}
+                      将覆盖现有文章 · {t.cost_pending ? '重跑成本待核' : `预计消耗 ${costLabel}`}
                     </div>
                   </div>
                   {t.available_rerun_modes?.organize ? (
@@ -168,7 +168,7 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
 
               <div className={s.sumGrid}>
                 <div className={s.sumCell}>
-                  <b>¥{totalCost.toFixed(3)}</b>
+                  <b>{costLabel}</b>
                   <span>总成本</span>
                 </div>
                 <div className={s.sumCell}>
@@ -186,7 +186,7 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
               </div>
 
               <div className={s.secH}>
-                <span>任务链 · {t.stage_runs.length} 步</span>
+                <span>任务链 · {t.stage_runs.length} 次执行</span>
                 <span className="r">
                   {t.status === 'done'
                     ? '已完成'
@@ -210,29 +210,30 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
                       ? { value: '…', label: '进行中', zero: false }
                       : r.status === 'queued' || r.status === 'skipped'
                       ? { value: '—', label: '等待中', zero: true }
-                      : r.status === 'failed'
-                      ? { value: '失败', label: r.error?.slice(0, 20) ?? '错误', zero: false }
-                      : r.cost_cny > 0
+                      : r.cost_pending || r.cost_cny > 0
                       ? {
-                          value: `¥${r.cost_cny.toFixed(4)}`,
-                          label: '本步成本',
+                          value: r.cost_cny ? `¥${r.cost_cny.toFixed(4)}` : '待核',
+                          label: r.cost_pending ? '费用待核' : '本步成本',
                           zero: false,
                         }
+                      : r.status === 'failed'
+                      ? { value: '失败', label: r.error?.slice(0, 20) ?? '错误', zero: false }
                       : { value: '—', label: '无计费', zero: true };
 
                   return (
-                    <div key={r.stage} className={s.chainStep}>
+                    <div key={`${r.stage}-${r.attempt ?? 1}`} className={s.chainStep}>
                       <div className={s.dotWrap}>
                         <div className={[s.dot, stepStateClass(r)].filter(Boolean).join(' ')} />
                       </div>
                       <div className={s.stepMain}>
                         <div className={s.stepName}>
-                          <b>{STAGE_LABEL[r.stage]}</b>
+                          <b>{STAGE_LABEL[r.stage]}{(r.attempt ?? 1) > 1 ? ` · 第 ${r.attempt} 次` : ''}</b>
                           <span className={[s.kind, kindCls].join(' ')}>
                             {r.model ?? r.provider ?? '—'}
                           </span>
                         </div>
                         <div className={s.stepMeta}>
+                          {r.error ? <span>{r.error}</span> : null}
                           {r.detail ? <span>{r.detail}</span> : null}
                           {stepMetaText(r) ? <span>{stepMetaText(r)}</span> : null}
                         </div>

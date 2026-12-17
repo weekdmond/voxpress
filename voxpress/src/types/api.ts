@@ -97,6 +97,7 @@ export interface Article {
   background_notes?: BackgroundNotes | null;
   likes_snapshot: number;
   duration_sec?: number;
+  cost_pending?: boolean;
   cost_cny?: number;
   published_at: ISO8601;
   created_at: ISO8601;
@@ -220,6 +221,7 @@ export interface Task {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
+  cost_pending?: boolean;
   cost_cny: number;
   started_at: ISO8601;
   updated_at: ISO8601;
@@ -227,6 +229,7 @@ export interface Task {
 }
 
 export interface TaskStageRun {
+  attempt?: number;
   stage: TaskStage;
   status: TaskStatus | 'skipped';
   provider: string | null;
@@ -237,6 +240,7 @@ export interface TaskStageRun {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
+  cost_pending?: boolean;
   cost_cny: number;
   detail: string | null;
   error: string | null;
@@ -259,6 +263,7 @@ export interface TaskFacetItem {
 export interface TaskSummary {
   today_tasks: number;
   today_success_rate: number;
+  today_cost_pending?: boolean;
   today_cost_cny: number;
   today_total_tokens: number;
   avg_elapsed_ms: number;

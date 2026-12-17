@@ -67,6 +67,23 @@ async def test_legacy_adoption_and_future_migrations(tmp_path):
                     "INSERT INTO public.settings(key,value) VALUES ('cookie', '{\"text\":\"PRIVATE-COOKIE\"}'::jsonb)"
                 )
             )
+            # Older workers counted all stages together. Preserve their usage while
+            # granting a fresh budget to a task waiting for its next stage.
+            await conn.execute(text("""
+                INSERT INTO public.tasks
+                    (id, source_url, title_guess, stage, status, progress, attempt_count, run_after,
+                     trigger_kind, input_tokens, output_tokens, total_tokens, cost_cny)
+                VALUES (gen_random_uuid(), 'queued', '', 'save', 'queued', 92, 5, now(),
+                        'manual', 50, 10, 60, 0),
+                       (gen_random_uuid(), 'running', '', 'save', 'running', 92, 6, now(),
+                        'manual', 50, 10, 60, 0.3)
+            """))
+            await conn.execute(text("""
+                INSERT INTO public.task_stage_runs
+                    (id, task_id, stage, status, provider, input_tokens, output_tokens, total_tokens, cost_cny)
+                SELECT gen_random_uuid(), id, 'organize', 'done', 'dashscope', 50, 10, 60, cost_cny
+                FROM public.tasks
+            """))
         (tmp_path / "audio").mkdir()
         (tmp_path / "audio" / "original.m4a").write_bytes(b"unchanged-media")
         await command("alembic", "upgrade", "head")
@@ -85,6 +102,15 @@ async def test_legacy_adoption_and_future_migrations(tmp_path):
             assert await conn.scalar(text("SELECT to_regclass('public.creators')")) is None
             after = await conn.scalar(text(f'SELECT to_jsonb(c) FROM "{schema}".creators c'))
             assert {k: after[k] for k in before} == before
+            tasks = (await conn.execute(text(f"""
+                SELECT t.status, t.attempt_count, t.cost_pending, r.attempt,
+                       r.total_tokens, r.cost_cny, r.cost_pending
+                FROM "{schema}".tasks t JOIN "{schema}".task_stage_runs r ON r.task_id = t.id
+                ORDER BY t.status
+            """))).all()
+            assert tasks[0] == ("queued", 0, True, 1, 60, 0, True)
+            assert tasks[1][:5] == ("running", 1, False, 1, 60)
+            assert float(tasks[1].cost_cny) == 0.3 and not tasks[1][-1]
             assert after["imported_by_user_id"] is None
             assert after["import_method"] == "legacy_unknown"
             assert (
@@ -114,7 +140,7 @@ async def test_legacy_adoption_and_future_migrations(tmp_path):
             for current in [schema, newcomer.schema]:
                 assert (
                     await conn.scalar(text(f'SELECT version_num FROM "{current}".alembic_version'))
-                    == "g2a4c6e8f0b1"
+                    == "b7d6e5f4a321"
                 )
                 assert (
                     await conn.scalar(

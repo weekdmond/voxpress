@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from voxpress.config import settings
 from voxpress.db import session_scope
@@ -19,7 +20,6 @@ from voxpress.task_metrics import merge_usage
 ACTIVE_STATUSES = ("queued", "running")
 STAGE_SEQUENCE = ("download", "transcribe", "correct", "organize", "save")
 PRIMARY_MODEL_STAGE_PRIORITY = ("organize", "correct", "transcribe")
-_ETA_UNSET = object()
 
 
 def _now() -> datetime:
@@ -46,12 +46,6 @@ class ClaimedTask:
     origin_request_id: UUID | None = None
 
 
-@dataclass(slots=True)
-class ArtifactSnapshot:
-    transcript_segments: list[tuple[int, str]]
-    organized: dict[str, Any] | None
-
-
 async def _load_video(s, task: Task) -> Video | None:
     if task.video_id:
         video = await s.get(Video, task.video_id)
@@ -72,19 +66,27 @@ async def _load_article(s, task: Task, video: Video | None) -> Article | None:
     return await s.scalar(select(Article).where(Article.video_id == video.id).limit(1))
 
 
+def _run_usage(run: TaskStageRun) -> dict[str, int | float]:
+    return {
+        "cost_pending": bool(run.cost_pending),
+        "input_tokens": int(run.input_tokens or 0),
+        "output_tokens": int(run.output_tokens or 0),
+        "total_tokens": int(run.total_tokens or 0),
+        "cost_cny": float(run.cost_cny or 0.0),
+    }
+
+
 def _serialize_stage_run(run: TaskStageRun) -> dict[str, Any]:
     return {
         "stage": run.stage,
+        "attempt": run.attempt,
         "status": run.status,
         "provider": run.provider,
         "model": run.model,
         "started_at": _iso(run.started_at),
         "finished_at": _iso(run.finished_at),
         "duration_ms": run.duration_ms,
-        "input_tokens": int(run.input_tokens or 0),
-        "output_tokens": int(run.output_tokens or 0),
-        "total_tokens": int(run.total_tokens or 0),
-        "cost_cny": float(run.cost_cny or 0.0),
+        **_run_usage(run),
         "detail": run.detail,
         "error": run.error,
     }
@@ -153,12 +155,13 @@ async def _build_task_payload_from_session(
         "rerun_of_task_id": str(task.rerun_of_task_id) if task.rerun_of_task_id else None,
         "resume_from_stage": task.resume_from_stage,
         "primary_model": _pick_primary_model(runs),
-        "models": [run.model for run in runs if run.model],
+        "models": list(dict.fromkeys(run.model for run in runs if run.model)),
         "elapsed_ms": _elapsed_ms(task),
         "input_tokens": int(task.input_tokens or 0),
         "output_tokens": int(task.output_tokens or 0),
         "total_tokens": int(task.total_tokens or 0),
         "cost_cny": float(task.cost_cny or 0.0),
+        "cost_pending": task.cost_pending,
         "started_at": _iso(task.started_at),
         "updated_at": _iso(task.updated_at),
         "finished_at": _iso(task.finished_at),
@@ -277,12 +280,13 @@ async def _build_task_payloads_from_session(
             "rerun_of_task_id": str(task.rerun_of_task_id) if task.rerun_of_task_id else None,
             "resume_from_stage": task.resume_from_stage,
             "primary_model": _pick_primary_model(task_runs),
-            "models": [run.model for run in task_runs if run.model],
+            "models": list(dict.fromkeys(run.model for run in task_runs if run.model)),
             "elapsed_ms": _elapsed_ms(task),
             "input_tokens": int(task.input_tokens or 0),
             "output_tokens": int(task.output_tokens or 0),
             "total_tokens": int(task.total_tokens or 0),
             "cost_cny": float(task.cost_cny or 0.0),
+            "cost_pending": task.cost_pending,
             "started_at": _iso(task.started_at),
             "updated_at": _iso(task.updated_at),
             "finished_at": _iso(task.finished_at),
@@ -335,168 +339,152 @@ async def emit_task_remove(task_id: UUID | str) -> None:
     await publish_task_event("remove", task_id)
 
 
-async def claim_next_task(stage: str, *, worker_name: str) -> ClaimedTask | None:
-    now = _now()
-    lease_owner = f"{worker_name}:{uuid4()}"
-    lease_until = now + timedelta(seconds=settings.task_lease_seconds)
-    async with session_scope() as s:
-        task = await s.scalar(
-            select(Task)
-            .where(Task.stage == stage)
-            .where(
-                or_(
-                    and_(
-                        Task.status == "queued",
-                        or_(Task.run_after.is_(None), Task.run_after <= now),
-                    ),
-                    and_(
-                        Task.status == "running",
-                        or_(
-                            Task.lease_expires_at.is_(None),
-                            Task.lease_expires_at <= now,
-                        ),
-                    ),
-                )
-            )
-            .order_by(Task.started_at.asc(), Task.updated_at.asc())
-            .with_for_update(skip_locked=True)
-            .limit(1)
+class LeaseLost(RuntimeError):
+    pass
+
+
+async def _db_now(s) -> datetime:
+    return await s.scalar(select(func.clock_timestamp()))
+
+
+async def _check_expiry(s, task: Task) -> None:
+    if task.lease_expires_at is None or task.lease_expires_at <= await _db_now(s):
+        raise LeaseLost(f"expired lease for {task.id}")
+
+
+async def require_lease(s, task_id: UUID, lease_owner: str, stage: str | None = None) -> Task:
+    # Check the database clock *after* acquiring the row lock, including after a wait.
+    task = await s.get(Task, task_id, with_for_update=True, populate_existing=True)
+    if (
+        not task
+        or task.status != "running"
+        or not lease_owner
+        or task.lease_owner != lease_owner
+        or (stage is not None and task.stage != stage)
+    ):
+        raise LeaseLost(f"lost lease for {task_id}")
+    await _check_expiry(s, task)
+    return task
+
+
+def _release(task: Task) -> None:
+    task.lease_owner = None
+    task.lease_expires_at = None
+    task.last_heartbeat_at = None
+    task.updated_at = _now()
+
+
+async def _current_run(s, task: Task) -> TaskStageRun | None:
+    return await s.scalar(
+        select(TaskStageRun).where(
+            TaskStageRun.task_id == task.id,
+            TaskStageRun.stage == task.stage,
+            TaskStageRun.attempt == task.attempt_count,
         )
-        if task is None:
-            return None
-        task.status = "running"
-        task.lease_owner = lease_owner
-        task.lease_expires_at = lease_until
-        task.last_heartbeat_at = now
-        task.attempt_count += 1
-        task.updated_at = now
-        task.error = None
-        claimed = ClaimedTask(id=task.id, stage=task.stage, lease_owner=lease_owner,
-                              origin_request_id=task.origin_request_id)
-    await emit_task_update(claimed.id)
-    return claimed
+    )
 
 
-async def heartbeat(task_id: UUID, *, lease_owner: str) -> bool:
-    now = _now()
-    lease_until = now + timedelta(seconds=settings.task_lease_seconds)
-    async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None or task.status != "running" or task.lease_owner != lease_owner:
-            return False
-        task.last_heartbeat_at = now
-        task.lease_expires_at = lease_until
-        task.updated_at = now
-    return True
+def _set_usage(row: TaskStageRun | Task, usage: dict) -> None:
+    row.input_tokens = int(usage["input_tokens"])
+    row.output_tokens = int(usage["output_tokens"])
+    row.total_tokens = int(usage["total_tokens"])
+    row.cost_cny = float(usage["cost_cny"])
+    row.cost_pending = bool(usage["cost_pending"])
 
 
 async def _rollup_task_metrics(s, task: Task) -> None:
-    runs = list(
-        (
-            await s.scalars(
-                select(TaskStageRun)
-                .where(TaskStageRun.task_id == task.id)
-                .order_by(TaskStageRun.started_at.asc().nulls_last())
-            )
-        ).all()
-    )
-    usage = merge_usage(
-        *[
-            {
-                "input_tokens": int(run.input_tokens or 0),
-                "output_tokens": int(run.output_tokens or 0),
-                "total_tokens": int(run.total_tokens or 0),
-                "cost_cny": float(run.cost_cny or 0.0),
-            }
-            for run in runs
-        ]
-    )
-    task.input_tokens = int(usage["input_tokens"])
-    task.output_tokens = int(usage["output_tokens"])
-    task.total_tokens = int(usage["total_tokens"])
-    task.cost_cny = float(usage["cost_cny"])
+    runs = (await s.scalars(select(TaskStageRun).where(TaskStageRun.task_id == task.id))).all()
+    _set_usage(task, merge_usage(*[_run_usage(run) for run in runs]))
     task.elapsed_ms = _elapsed_ms(task)
 
 
-async def start_stage_run(
-    task_id: UUID,
-    *,
-    lease_owner: str,
-    stage: str,
-    provider: str | None = None,
-    model: str | None = None,
-    detail: str | None = None,
-) -> bool:
+def _end_run(run: TaskStageRun, status: str, detail: str | None, error: str | None) -> None:
     now = _now()
-    async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None or task.status != "running" or task.lease_owner != lease_owner:
-            return False
-        run = await s.scalar(
-            select(TaskStageRun).where(TaskStageRun.task_id == task_id, TaskStageRun.stage == stage).limit(1)
-        )
-        if run is None:
-            run = TaskStageRun(task_id=task_id, stage=stage)
-            s.add(run)
-        run.status = "running"
-        run.provider = provider
-        run.model = model
-        run.started_at = now
-        run.finished_at = None
-        run.duration_ms = None
-        run.input_tokens = 0
-        run.output_tokens = 0
-        run.total_tokens = 0
-        run.cost_cny = 0
-        run.detail = detail
-        run.error = None
-        run.updated_at = now
-    await emit_task_update(task_id)
-    return True
+    run.status = status
+    run.finished_at = run.updated_at = now
+    run.started_at = run.started_at or now
+    run.duration_ms = max(0, int((now - run.started_at).total_seconds() * 1000))
+    run.detail = detail or run.detail
+    run.error = error
 
 
-async def finish_stage_run(
-    task_id: UUID,
-    *,
-    lease_owner: str,
-    stage: str,
-    status: str,
-    detail: str | None = None,
-    error: str | None = None,
-    provider: str | None = None,
-    model: str | None = None,
-    input_tokens: int = 0,
-    output_tokens: int = 0,
-    total_tokens: int = 0,
-    cost_cny: float = 0.0,
-) -> bool:
-    now = _now()
-    async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None or task.lease_owner not in (lease_owner, None):
-            return False
-        run = await s.scalar(
-            select(TaskStageRun).where(TaskStageRun.task_id == task_id, TaskStageRun.stage == stage).limit(1)
-        )
-        if run is None:
-            run = TaskStageRun(task_id=task_id, stage=stage)
-            s.add(run)
-        run.status = status
-        run.provider = provider or run.provider
-        run.model = model or run.model
-        if run.started_at is None:
-            run.started_at = task.started_at or now
-        run.finished_at = now
-        run.duration_ms = max(0, int((now - run.started_at).total_seconds() * 1000))
-        run.input_tokens = max(0, int(input_tokens))
-        run.output_tokens = max(0, int(output_tokens))
-        run.total_tokens = max(0, int(total_tokens))
-        run.cost_cny = max(0.0, float(cost_cny))
-        run.detail = detail or run.detail
-        run.error = error
-        run.updated_at = now
+async def _interrupt(s, task: Task, error: str | None, *, canceled: bool = False) -> None:
+    run = await _current_run(s, task)
+    if run is not None and not run.finished_at:
+        _end_run(run, "canceled" if canceled else "failed", task.detail, error)
+        if run.provider == "dashscope":
+            # The provider may have accepted work before the result was lost.
+            run.cost_pending = True
         await _rollup_task_metrics(s, task)
-    await emit_task_update(task_id)
+
+
+async def claim_next_task(stage: str, *, worker_name: str) -> ClaimedTask | None:
+    while True:
+        async with session_scope() as s:
+            task = await s.scalar(
+                select(Task)
+                .where(
+                    Task.stage == stage,
+                    or_(
+                        and_(
+                            Task.status == "queued",
+                            or_(Task.run_after.is_(None), Task.run_after <= func.now()),
+                        ),
+                        and_(
+                            Task.status == "running",
+                            or_(
+                                Task.lease_expires_at.is_(None), Task.lease_expires_at <= func.now()
+                            ),
+                        ),
+                    ),
+                )
+                .order_by(Task.started_at.asc(), Task.updated_at.asc())
+                .with_for_update(skip_locked=True)
+                .limit(1)
+            )
+            if task is None:
+                return None
+            if task.status == "running":
+                await _interrupt(s, task, "租约已过期")
+            now = await _db_now(s)
+            if task.attempt_count >= settings.task_max_stage_attempts:
+                task.status = "failed"
+                task.error = f"{stage} 阶段已达到 {task.attempt_count} 次执行上限"
+                task.finished_at = now
+                _release(task)
+                task.elapsed_ms = _elapsed_ms(task)
+                claimed = None
+            else:
+                task.status = "running"
+                task.lease_owner = f"{worker_name}:{uuid4()}"
+                task.lease_expires_at = now + timedelta(seconds=settings.task_lease_seconds)
+                task.last_heartbeat_at = task.updated_at = now
+                task.attempt_count += 1
+                task.error = None
+                s.add(
+                    TaskStageRun(
+                        task_id=task.id,
+                        stage=stage,
+                        attempt=task.attempt_count,
+                        started_at=now,
+                        status="running",
+                    )
+                )
+                claimed = ClaimedTask(task.id, stage, task.lease_owner, task.origin_request_id)
+        await emit_task_update(task.id)
+        if claimed:
+            return claimed
+
+
+async def heartbeat(task_id: UUID, *, lease_owner: str) -> bool:
+    async with session_scope() as s:
+        try:
+            task = await require_lease(s, task_id, lease_owner)
+        except LeaseLost:
+            return False
+        now = await _db_now(s)
+        task.last_heartbeat_at = task.updated_at = now
+        task.lease_expires_at = now + timedelta(seconds=settings.task_lease_seconds)
     return True
 
 
@@ -504,142 +492,133 @@ async def update_task_progress(
     task_id: UUID,
     *,
     lease_owner: str,
-    progress: int | None = None,
-    detail: str | None = None,
-    eta_sec: int | None | object = _ETA_UNSET,
-) -> bool:
-    async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None or task.status != "running" or task.lease_owner != lease_owner:
-            return False
-        if progress is not None:
-            task.progress = progress
-        if detail is not None:
-            task.detail = detail
-        if eta_sec is not _ETA_UNSET:
-            task.eta_sec = eta_sec
-        task.updated_at = _now()
-        run = await s.scalar(
-            select(TaskStageRun).where(TaskStageRun.task_id == task_id, TaskStageRun.stage == task.stage).limit(1)
-        )
-        if run is not None and detail is not None:
-            run.detail = detail
-            run.updated_at = task.updated_at
-    await emit_task_update(task_id)
-    return True
-
-
-async def queue_next_stage(
-    task_id: UUID,
-    *,
-    lease_owner: str,
-    next_stage: str,
+    stage: str,
+    provider: str,
+    model: str | None,
     progress: int,
     detail: str,
-) -> bool:
+) -> None:
     async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None or task.status != "running" or task.lease_owner != lease_owner:
-            return False
-        task.stage = next_stage
-        task.status = "queued"
+        task = await require_lease(s, task_id, lease_owner, stage)
+        run = await _current_run(s, task)
+        if run is None or run.finished_at:
+            raise LeaseLost(f"missing active attempt for {task_id}")
+        task.progress = progress
+        task.eta_sec = None
+        run.detail = task.detail = detail
+        run.model = model
+        run.provider = provider
+        task.updated_at = _now()
+    await emit_task_update(task_id)
+
+
+async def record_usage(task_id: UUID, lease_owner: str, stage: str, usage: dict) -> None:
+    """Checkpoint each provider response, even if subsequent parsing or calls fail."""
+    async with session_scope() as s:
+        task = await require_lease(s, task_id, lease_owner, stage)
+        run = await _current_run(s, task)
+        if run is None or run.finished_at:
+            raise LeaseLost(f"missing active attempt for {task_id}")
+        _set_usage(run, merge_usage(_run_usage(run), usage))
+        await _rollup_task_metrics(s, task)
+
+
+@asynccontextmanager
+async def stage_result(
+    task_id: UUID,
+    lease_owner: str,
+    stage: str,
+    *,
+    next_stage: str | None,
+    progress: int,
+    detail: str,
+    provider: str | None = None,
+    model: str | None = None,
+    error: str | None = None,
+):
+    """Write business data, finalize the attempt and transition in one short transaction."""
+    async with session_scope() as s:
+        task = await require_lease(s, task_id, lease_owner, stage)
+        run = await _current_run(s, task)
+        if run is None or run.finished_at:
+            raise LeaseLost(f"missing active attempt for {task_id}")
+        yield s, task
+        if provider:
+            run.provider = provider
+        if model:
+            run.model = model
+        _end_run(run, "failed" if error else "done", detail, error)
         task.progress = progress
         task.detail = detail
         task.error = None
-        task.run_after = _now()
-        task.lease_owner = None
-        task.lease_expires_at = None
-        task.last_heartbeat_at = None
-        task.updated_at = _now()
+        if next_stage is None:
+            if stage != "save" or task.article_id is None:
+                raise RuntimeError("任务尚未保存文章")
+            task.status = "done"
+            task.finished_at = _now()
+        else:
+            if STAGE_SEQUENCE.index(next_stage) <= STAGE_SEQUENCE.index(stage):
+                raise ValueError("Stage transition must move forward")
+            task.stage = next_stage
+            task.attempt_count = 0
+            task.status = "queued"
+            task.run_after = await _db_now(s)
         await _rollup_task_metrics(s, task)
+        await s.flush()
+        await _check_expiry(s, task)
+        _release(task)
     await emit_task_update(task_id)
-    return True
+    if next_stage is None:
+        await emit_task_remove(task_id)
 
 
-async def _finalize_current_stage_run(s, task: Task, *, status: str, detail: str | None, error: str | None) -> None:
-    run = await s.scalar(
-        select(TaskStageRun).where(TaskStageRun.task_id == task.id, TaskStageRun.stage == task.stage).limit(1)
-    )
-    if run is None:
-        run = TaskStageRun(task_id=task.id, stage=task.stage)
-        s.add(run)
-    elif run.finished_at is not None and run.status in {"done", "failed", "canceled", "skipped"}:
-        return
-    if run.started_at is None:
-        run.started_at = task.started_at or _now()
-    run.status = status
-    run.finished_at = _now()
-    run.duration_ms = max(0, int((run.finished_at - run.started_at).total_seconds() * 1000))
-    run.detail = detail or run.detail
-    run.error = error
-    run.updated_at = _now()
-
-
-async def mark_task_done(
+async def mark_task_failed(
     task_id: UUID,
     *,
     lease_owner: str,
-    article_id: UUID,
+    error: str,
+    retryable: bool = False,
 ) -> bool:
     async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None or task.status != "running" or task.lease_owner != lease_owner:
+        try:
+            task = await require_lease(s, task_id, lease_owner)
+        except LeaseLost:
             return False
-        task.status = "done"
-        task.stage = "save"
-        task.progress = 100
-        task.detail = "完成"
-        task.article_id = article_id
-        task.finished_at = _now()
-        task.lease_owner = None
-        task.lease_expires_at = None
-        task.last_heartbeat_at = None
-        task.updated_at = _now()
-        await _finalize_current_stage_run(s, task, status="done", detail="完成", error=None)
-        await _rollup_task_metrics(s, task)
-    await emit_task_update(task_id)
-    await emit_task_remove(task_id)
-    return True
-
-
-async def mark_task_failed(task_id: UUID, *, lease_owner: str, error: str) -> bool:
-    async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None:
-            return False
-        if task.status == "canceled":
-            return False
-        if task.lease_owner not in (lease_owner, None):
-            return False
-        task.status = "failed"
-        task.error = error
-        task.finished_at = _now()
-        task.lease_owner = None
-        task.lease_expires_at = None
-        task.last_heartbeat_at = None
-        task.updated_at = _now()
-        await _finalize_current_stage_run(s, task, status="failed", detail=task.detail, error=error)
-        await _rollup_task_metrics(s, task)
+        await _interrupt(s, task, error)
+        if retryable and task.attempt_count < settings.task_max_stage_attempts:
+            delay = min(60, 2**task.attempt_count)
+            task.status = "queued"
+            task.run_after = await _db_now(s) + timedelta(seconds=delay)
+            task.detail = f"连接失败，{delay} 秒后重试"
+        else:
+            task.status = "failed"
+            task.error = error
+            task.finished_at = _now()
+            task.elapsed_ms = _elapsed_ms(task)
+        _release(task)
     await emit_task_update(task_id)
     return True
 
 
-async def cancel_task(task_id: UUID, *, detail: str = "已取消") -> Task | None:
+async def cancel_task(
+    task_id: UUID,
+    *,
+    detail: str = "已取消",
+    lease_owner: str | None = None,
+) -> Task | None:
     async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None:
-            return None
-        if task.status not in ACTIVE_STATUSES:
+        if lease_owner is None:  # Explicit user cancellation.
+            task = await s.get(Task, task_id, with_for_update=True)
+        else:
+            task = await require_lease(s, task_id, lease_owner)
+        if task is None or task.status not in ACTIVE_STATUSES:
             return task
         task.status = "canceled"
         task.detail = detail
         task.finished_at = _now()
-        task.lease_owner = None
-        task.lease_expires_at = None
-        task.last_heartbeat_at = None
-        task.updated_at = _now()
-        await _finalize_current_stage_run(s, task, status="canceled", detail=detail, error=None)
-        await _rollup_task_metrics(s, task)
+        task.elapsed_ms = _elapsed_ms(task)
+        await _interrupt(s, task, None, canceled=True)
+        _release(task)
     await emit_task_update(task_id)
     await emit_task_remove(task_id)
     return task
@@ -656,46 +635,6 @@ async def load_active_task_ids() -> list[UUID]:
                 )
             ).all()
         )
-
-
-async def save_transcript_artifact(task_id: UUID, segments: list[tuple[int, str]]) -> None:
-    payload = [[ts, text] for ts, text in segments]
-    async with session_scope() as s:
-        artifact = await s.get(TaskArtifact, task_id)
-        if artifact is None:
-            artifact = TaskArtifact(task_id=task_id)
-            s.add(artifact)
-        artifact.transcript_segments = payload
-        artifact.updated_at = _now()
-
-
-async def save_organized_artifact(task_id: UUID, organized: dict[str, Any]) -> None:
-    async with session_scope() as s:
-        artifact = await s.get(TaskArtifact, task_id)
-        if artifact is None:
-            artifact = TaskArtifact(task_id=task_id)
-            s.add(artifact)
-        artifact.organized = organized
-        artifact.updated_at = _now()
-
-
-async def load_artifact(task_id: UUID) -> ArtifactSnapshot:
-    async with session_scope() as s:
-        artifact = await s.get(TaskArtifact, task_id)
-        segments_raw = list(artifact.transcript_segments or []) if artifact else []
-        organized = dict(artifact.organized or {}) if artifact and artifact.organized else None
-    segments: list[tuple[int, str]] = []
-    for row in segments_raw:
-        if isinstance(row, (list, tuple)) and len(row) == 2:
-            segments.append((int(row[0]), str(row[1])))
-    return ArtifactSnapshot(transcript_segments=segments, organized=organized)
-
-
-async def clear_artifact(task_id: UUID) -> None:
-    async with session_scope() as s:
-        artifact = await s.get(TaskArtifact, task_id)
-        if artifact is not None:
-            await s.delete(artifact)
 
 
 async def available_rerun_modes(task_id: UUID | str, *, session=None) -> dict[str, bool]:

@@ -20,7 +20,7 @@ import {
 } from '@/lib/articleList';
 import { thumbGradient } from '@/lib/gradients';
 import { mediaCandidates } from '@/lib/media';
-import { formatCount, formatDateTime, formatDuration } from '@/lib/format';
+import { formatCost, formatCount, formatDateTime, formatDuration } from '@/lib/format';
 import type {
   Article,
   ArticleFacets,
@@ -575,9 +575,8 @@ export function ArticlesPage() {
                       <Icon name="doc" size={11} />
                       {a.word_count.toLocaleString()}
                     </span>
-                    <span className={s.metric} title="生成成本">
-                      <span className={s.yuan}>¥</span>
-                      {(a.cost_cny ?? 0).toFixed(3)}
+                    <span className={s.metric} title="最近一次成功任务的估算费用">
+                      {formatCost(a.cost_cny, a.cost_pending)}
                     </span>
                     <span className={s.metric} title="点赞数">
                       <Icon name="heart" size={11} />

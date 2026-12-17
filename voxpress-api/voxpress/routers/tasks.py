@@ -18,7 +18,7 @@ from sqlalchemy.orm import aliased
 from voxpress.auth import session_is_valid
 from voxpress.db import get_session, session_scope
 from voxpress.errors import CreatorStopped, InvalidUrl, TaskNotFound
-from voxpress.models import Article, Creator, Task, TaskStageRun, Transcript, Video
+from voxpress.models import Article, Creator, Task, TaskArtifact, TaskStageRun, Transcript, Video
 from voxpress.schemas import (
     Page,
     TaskBatchIn,
@@ -325,11 +325,8 @@ async def _resolve_rerun_stage(s: AsyncSession, task: Task, mode: str) -> str | 
             await s.scalar(select(Transcript.video_id).where(Transcript.video_id == task.video_id).limit(1))
         ) is not None
     if task.stage == "save":
-        from voxpress.models import TaskArtifact
-
-        organized_ready = (
-            await s.scalar(select(TaskArtifact.task_id).where(TaskArtifact.task_id == task.id).limit(1))
-        ) is not None
+        artifact = await s.get(TaskArtifact, task.id)
+        organized_ready = bool(artifact and artifact.organized)
 
     if mode == "full":
         return "download"
@@ -410,6 +407,7 @@ async def tasks_summary(
             Task.id.label("id"),
             Task.started_at.label("started_at"),
             Task.cost_cny.label("cost_cny"),
+            Task.cost_pending.label("cost_pending"),
             Task.total_tokens.label("total_tokens"),
             Task.elapsed_ms.label("elapsed_ms"),
             filtered_statuses.c.effective_status.label("effective_status"),
@@ -435,7 +433,9 @@ async def tasks_summary(
     )
     today_failed = int(
         await s.scalar(
-            select(func.count()).select_from(task_rows).where(
+            select(func.count())
+            .select_from(task_rows)
+            .where(
                 task_rows.c.started_at >= today_cutoff,
                 task_rows.c.effective_status == "failed",
             )
@@ -444,17 +444,14 @@ async def tasks_summary(
     )
     denom = today_success + today_failed
     success_rate = round((today_success / denom) * 100, 1) if denom else 0.0
-    total_cost = round(
-        float(
-            await s.scalar(
-                select(func.coalesce(func.sum(task_rows.c.cost_cny), 0)).where(
-                    task_rows.c.started_at >= today_cutoff
-                )
+    subtotal, pending = (
+        await s.execute(
+            select(func.sum(task_rows.c.cost_cny), func.bool_or(task_rows.c.cost_pending)).where(
+                task_rows.c.started_at >= today_cutoff
             )
-            or 0.0
-        ),
-        4,
-    )
+        )
+    ).one()
+    total_cost = round(float(subtotal or 0), 4)
     total_tokens = int(
         await s.scalar(
             select(func.coalesce(func.sum(task_rows.c.total_tokens), 0)).where(
@@ -498,6 +495,7 @@ async def tasks_summary(
         today_tasks=today_tasks,
         today_success_rate=success_rate,
         today_cost_cny=total_cost,
+        today_cost_pending=bool(pending),
         today_total_tokens=total_tokens,
         avg_elapsed_ms=avg_elapsed,
         status_counts=status_counts,
@@ -611,6 +609,10 @@ async def rerun_tasks(payload: TaskRerunIn, s: AsyncSession = Depends(get_sessio
                 else "等待重跑 · 全链路"
             ),
         )
+        if rerun_stage == "save":
+            artifact = await s.get(TaskArtifact, task.id)
+            if artifact and artifact.organized:
+                s.add(TaskArtifact(task_id=next_task.id, organized=artifact.organized))
         created.append(next_task.id)
     await s.commit()
     for task_id in created:
@@ -662,7 +664,24 @@ async def export_tasks(
     payloads = await build_task_payloads(task_ids)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["任务 ID", "状态", "阶段", "文章标题", "创作者", "触发方式", "开始", "结束", "耗时(ms)", "tokens", "成本(¥)", "错误信息"])
+    writer.writerow(
+        [
+            "任务 ID",
+            "状态",
+            "阶段",
+            "文章标题",
+            "创作者",
+            "触发方式",
+            "开始",
+            "结束",
+            "耗时(ms)",
+            "tokens",
+            "成本(¥)",
+            "错误信息",
+            "费用状态",
+            "重跑来源任务 ID",
+        ]
+    )
     for item in payloads:
         writer.writerow(
             [
@@ -678,6 +697,8 @@ async def export_tasks(
                 item.get("total_tokens") or 0,
                 item.get("cost_cny") or 0,
                 item.get("error") or "",
+                "待核" if item.get("cost_pending") else "已估算",
+                item.get("rerun_of_task_id") or "",
             ]
         )
     return Response(

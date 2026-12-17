@@ -12,14 +12,12 @@ from uuid import uuid4
 
 import httpx
 import pytest
-import pytest_asyncio
 from sqlalchemy import select, text
 
 from voxpress import auth
 from voxpress.config import settings
 from voxpress.db import engine, session_scope
-from voxpress.main import create_app
-from voxpress.models import Creator, Video, Article, Task, TaskStageRun, SettingEntry
+from voxpress.models import Creator, Article, Task, TaskStageRun
 from voxpress.tenancy import tenant_scope, current_tenant, event_channel
 from voxpress.media_store import audio_object_key, TenantMediaStore
 from voxpress.runtime_settings import (
@@ -33,118 +31,6 @@ pytestmark = [
         not os.getenv("VOXPRESS_TEST_DATABASE"), reason="Requires disposable VOXPRESS_TEST_DATABASE"
     ),
 ]
-
-
-@pytest_asyncio.fixture
-async def accounts(monkeypatch, tmp_path):
-    assert "voxpress_auth_test_" in settings.db_url, "Refusing to use a non-test database"
-    monkeypatch.setattr(settings, "cors_origins", "https://testserver")
-    monkeypatch.setattr(settings, "auth_cookie_secure", True)
-    monkeypatch.setattr(settings, "audio_dir", tmp_path / "audio")
-    monkeypatch.setattr(settings, "video_dir", tmp_path / "video")
-    monkeypatch.setattr(settings, "dashscope_api_key", "ENV-OWNER-SECRET")
-    async with engine.begin() as conn:
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"))
-    await auth.ensure_control_schema()
-    alice = await auth.provision_user(
-        "alice", "Alice", "Alice-Password-123!", is_admin=True, must_change_password=False
-    )
-    bob = await auth.provision_user("bob", "Bob", "Bob-Password-123!", must_change_password=False)
-    ids = {}
-    for tenant in [alice, bob]:
-        with tenant_scope(tenant):
-            async with session_scope() as session:
-                c = Creator(
-                    id=1,
-                    platform="douyin",
-                    external_id="same-platform-id",
-                    handle="same-handle",
-                    name=tenant.username,
-                    verified=False,
-                    followers=0,
-                    total_likes=0,
-                    video_count=1,
-                )
-                session.add(c)
-                await session.flush()
-                video = Video(
-                    id="same-video-id",
-                    creator_id=1,
-                    title=f"{tenant.username} private video",
-                    duration_sec=60,
-                    source_url="https://www.douyin.com/video/123",
-                    published_at=datetime.now(timezone.utc),
-                )
-                session.add(video)
-                await session.flush()
-                aid = uuid4()
-                tid = uuid4()
-                ids[tenant.username] = (aid, tid)
-                session.add(
-                    Article(
-                        id=aid,
-                        video_id=video.id,
-                        creator_id=1,
-                        title=f"{tenant.username} article",
-                        summary="",
-                        content_md="private text",
-                        content_html="<p>private text</p>",
-                        word_count=12,
-                        published_at=datetime.now(timezone.utc),
-                    )
-                )
-                await session.flush()
-                session.add(
-                    Task(
-                        id=tid,
-                        creator_id=1,
-                        video_id=video.id,
-                        article_id=aid,
-                        source_url=video.source_url,
-                        stage="save",
-                        status="done",
-                        title_guess=f"{tenant.username} task",
-                    )
-                )
-                session.add(
-                    SettingEntry(key="dashscope", value={"api_key": f"{tenant.username}-secret"})
-                )
-    app = create_app()
-    clients = []
-
-    async def login(username, password):
-        client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="https://testserver"
-        )
-        clients.append(client)
-        response = await client.post(
-            "/api/auth/login", json={"username": username, "password": password}
-        )
-        assert response.status_code == 200, response.text
-        client.headers["x-csrf-token"] = response.json()["csrf_token"]
-        client.headers["origin"] = "https://testserver"
-        return client
-
-    a = await login("alice", "Alice-Password-123!")
-    b = await login("bob", "Bob-Password-123!")
-    yield {
-        "alice": alice,
-        "bob": bob,
-        "a": a,
-        "b": b,
-        "app": app,
-        "ids": ids,
-        "login": login,
-        "tmp_path": tmp_path,
-    }
-    for client in clients:
-        await client.aclose()
-    async with engine.begin() as conn:
-        rows = (await conn.execute(select(auth.users.c.id))).scalars().all()
-        for uid in rows:
-            await conn.execute(text(f'DROP SCHEMA "tenant_{uid.hex}" CASCADE'))
-        await conn.run_sync(auth.control_metadata.drop_all)
-    await engine.dispose()
 
 
 async def test_anonymous_cannot_read_write_stream_or_export(accounts):
@@ -507,3 +393,46 @@ async def test_worker_claims_and_import_attribution_follow_owner(accounts, monke
                 assert creator.import_request_id == request_ids[name]
 
     await asyncio.gather(run("alice"), run("bob"))
+
+
+async def test_share_writeback_and_exports_with_identical_ids(accounts):
+    a, b = accounts["a"], accounts["b"]
+    # The same video, article, task and exported filename exist in both schemas.
+    article_id, task_id = accounts["ids"]["alice"]
+    with tenant_scope(accounts["bob"]):
+        async with session_scope() as s:
+            bob_article, bob_task = accounts["ids"]["bob"]
+            await s.delete(await s.get(Task, bob_task))
+            await s.flush()
+            article = await s.get(Article, bob_article)
+            article.id = article_id
+            article.content_md = "bob private text"
+            await s.flush()
+            s.add(
+                Task(
+                    id=task_id,
+                    article_id=article_id,
+                    creator_id=1,
+                    video_id=article.video_id,
+                    status="done",
+                    stage="save",
+                    source_url="bob-source",
+                )
+            )
+
+    response = await a.post("/api/articles/share/claude", json={"article_ids": [str(article_id)]})
+    assert response.status_code == 200, response.text
+    share = response.json()
+    assert "alice article" in (await a.get(share["download_url"])).text
+    assert (await b.get(share["download_url"])).status_code == 404
+    updates = {"articles": [{"id": str(article_id), "content_md": "alice revision"}]}
+    assert (await b.post(share["writeback_url"], json=updates)).status_code == 404
+    path = f"/api/articles/{article_id}/export.md"
+    assert (await a.get(path)).text == "private text"
+    assert (await b.get(path)).text == "bob private text"
+    assert (await a.post(share["writeback_url"], json=updates)).json()["updated"] == 1
+    for client, owner, content in [(a, "alice", "alice revision"), (b, "bob", "bob private text")]:
+        md = await client.get(path)
+        assert md.text == content and str(article_id) in md.headers["content-disposition"]
+        rows = list(csv.DictReader(io.StringIO((await client.get("/api/tasks/export")).text)))
+        assert [(r["任务 ID"], r["创作者"]) for r in rows] == [(str(task_id), owner)]

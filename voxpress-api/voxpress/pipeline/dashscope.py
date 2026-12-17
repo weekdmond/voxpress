@@ -23,7 +23,7 @@ from voxpress.prompts import (
     DEFAULT_ORGANIZER_TEMPLATE,
 )
 from voxpress.runtime_settings import load_dashscope_runtime_settings
-from voxpress.task_metrics import llm_usage_from_dashscope, merge_usage
+from voxpress.task_metrics import llm_usage_from_dashscope, merge_usage, report_usage
 from voxpress.topic_taxonomy import (
     clean_article_keywords,
     clean_keyword_tags,
@@ -88,11 +88,12 @@ class DashScopeChatClient:
             )
             _raise_dashscope_http_error(response, prefix="DashScope 对话请求失败")
             payload = response.json()
+        usage = llm_usage_from_dashscope(model, payload.get("usage"))
+        await report_usage(usage)
         raw = str(((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
         data = _loose_json(raw)
         if not data:
             logger.warning("DashScope returned empty/non-JSON payload (first 200 chars): %s", raw[:200])
-        usage = llm_usage_from_dashscope(model, payload.get("usage"))
         return DashScopeChatResult(data=data, usage=usage)
 
     async def chat_json(

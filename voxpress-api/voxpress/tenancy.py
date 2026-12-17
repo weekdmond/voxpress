@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from tempfile import TemporaryDirectory
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,9 +56,33 @@ def tenant_scope(tenant: Tenant, request_id: UUID | None = None):
         _tenant.reset(token)
 
 
-def tenant_media_path(base: Path) -> Path:
+def tenant_media_root(base: Path) -> Path:
     tenant = current_tenant()
     return base.parent / "tenants" / tenant.id.hex / base.name if tenant else base
+
+
+_attempt_dirs: ContextVar[dict[Path, Path] | None] = ContextVar("attempt_dirs", default=None)
+
+
+def tenant_media_path(base: Path) -> Path:
+    root = tenant_media_root(base)
+    return (_attempt_dirs.get() or {}).get(root, root)
+
+
+@contextmanager
+def attempt_media_scope(*roots: Path):
+    """Keep overlapping attempts from deleting or replacing each other's files."""
+    require_tenant()
+    with ExitStack() as stack:
+        dirs = {}
+        for root in roots:
+            root.mkdir(parents=True, exist_ok=True)
+            dirs[root] = Path(stack.enter_context(TemporaryDirectory(dir=root, prefix=".attempt-")))
+        token = _attempt_dirs.set(dirs)
+        try:
+            yield
+        finally:
+            _attempt_dirs.reset(token)
 
 
 def object_key_prefix() -> str:

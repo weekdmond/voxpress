@@ -263,6 +263,7 @@ class Task(Base):
     input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     cost_cny: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False, default=0)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     run_after: Mapped[datetime] = mapped_column(
@@ -308,7 +309,7 @@ class TaskStageRun(Base):
             "status IN ('queued','running','done','failed','canceled','skipped')",
             name="ck_task_stage_runs_status",
         ),
-        UniqueConstraint("task_id", "stage", name="uq_task_stage_runs_task_stage"),
+        UniqueConstraint("task_id", "stage", "attempt", name="uq_task_stage_runs_attempt"),
         Index("idx_task_stage_runs_task", "task_id"),
         Index("idx_task_stage_runs_model", "model"),
     )
@@ -321,6 +322,7 @@ class TaskStageRun(Base):
         ForeignKey("tasks.id", ondelete="CASCADE"),
         nullable=False,
     )
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     stage: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="queued")
     provider: Mapped[str | None] = mapped_column(Text)
@@ -331,6 +333,7 @@ class TaskStageRun(Base):
     input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     cost_cny: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False, default=0)
     detail: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)

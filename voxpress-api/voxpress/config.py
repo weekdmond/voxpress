@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     correct_concurrency: int = Field(default=8, ge=1, le=20)
     organize_concurrency: int = Field(default=8, ge=1, le=20)
     save_concurrency: int = Field(default=4, ge=1, le=20)
+    task_max_stage_attempts: int = Field(default=3, ge=1, le=20)
     task_lease_seconds: int = Field(default=120, ge=30, le=3600)
     task_heartbeat_seconds: int = Field(default=15, ge=5, le=300)
     worker_poll_interval_ms: int = Field(default=1200, ge=100, le=10_000)

@@ -5,10 +5,10 @@ import hashlib
 import logging
 import mimetypes
 from pathlib import Path
-from urllib.parse import urlparse
 
-import httpx
 import oss2
+
+from voxpress.remote_image import fetch_image, image_url
 from voxpress.tenancy import current_user_id, object_key_prefix
 
 from voxpress.runtime_settings import (
@@ -18,22 +18,6 @@ from voxpress.runtime_settings import (
 )
 
 logger = logging.getLogger(__name__)
-
-DOUYIN_MEDIA_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://www.douyin.com/",
-}
-
-_CONTENT_TYPE_BY_SUFFIX = {
-    ".avif": "image/avif",
-    ".jpeg": "image/jpeg",
-    ".jpg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-}
 
 
 class MediaStoreError(RuntimeError):
@@ -45,16 +29,6 @@ def _guess_content_type(path: Path) -> str:
     return content_type or "application/octet-stream"
 
 
-def _suffix_for_remote(url: str, content_type: str | None = None) -> str:
-    parsed = urlparse(url)
-    suffix = Path(parsed.path).suffix.lower()
-    if suffix:
-        return suffix
-    if content_type:
-        for known_suffix, known_type in _CONTENT_TYPE_BY_SUFFIX.items():
-            if content_type.startswith(known_type):
-                return known_suffix
-    return ""
 class OssMediaStore:
     def __init__(self) -> None:
         self._config = build_oss_runtime_settings(None)
@@ -119,13 +93,28 @@ class OssMediaStore:
                 "Content-Type": _guess_content_type(path),
                 "Cache-Control": "private, max-age=31536000, immutable",
             }
-            await asyncio.to_thread(
-                bucket.put_object_from_file,
-                object_key,
-                str(path),
-                headers=headers,
-            )
+            # An expired attempt can finish uploading after its replacement.
+            # Make creation conditional at OSS as well as checking the cache.
+            headers["x-oss-forbid-overwrite"] = "true"
+            try:
+                await asyncio.to_thread(
+                    bucket.put_object_from_file,
+                    object_key,
+                    str(path),
+                    headers=headers,
+                )
+            except oss2.exceptions.ServerError as exc:
+                if exc.status != 409 or exc.code != "FileAlreadyExists":
+                    raise
         return object_key
+
+    async def has_object(self, object_key: str) -> bool:
+        if not await self.is_enabled():
+            return False
+        try:
+            return await asyncio.to_thread(self._client().object_exists, object_key)
+        except oss2.exceptions.OssError as exc:
+            raise MediaStoreError("无法检查归档媒体") from exc
 
     async def download_file(self, object_key: str, *, path: Path) -> Path:
         await self.refresh()
@@ -140,35 +129,23 @@ class OssMediaStore:
         return path
 
     async def cache_remote_image(self, source_url: str) -> str | None:
+        host = image_url(source_url).host
         await self.refresh()
         if not self.enabled:
             return None
         bucket = self._client()
-        parsed = urlparse(source_url)
-        host = (parsed.hostname or "unknown").lower()
         digest = hashlib.sha256(source_url.encode("utf-8")).hexdigest()
-        suffix = _suffix_for_remote(source_url)
-        object_key = f"{object_key_prefix()}douyin/images/{host}/{digest}{suffix}"
-        exists = await asyncio.to_thread(bucket.object_exists, object_key)
-        if exists:
+        # Keep unchecked legacy cache entries out of the new path.
+        object_key = f"{object_key_prefix()}douyin/images/v2/{host}/{digest}"
+        if await asyncio.to_thread(bucket.object_exists, object_key):
             return object_key
 
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=12) as client:
-                res = await client.get(source_url, headers=DOUYIN_MEDIA_HEADERS)
-                res.raise_for_status()
-        except httpx.HTTPError as e:
-            raise MediaStoreError("拉取远程图片失败") from e
-
-        content_type = (res.headers.get("content-type") or "image/jpeg").split(";", 1)[0]
-        if not suffix:
-            suffix = _suffix_for_remote(source_url, content_type)
-            object_key = f"{object_key_prefix()}douyin/images/{host}/{digest}{suffix}"
+        body, content_type = await fetch_image(source_url)
         headers = {
             "Content-Type": content_type,
             "Cache-Control": "private, max-age=31536000, immutable",
         }
-        await asyncio.to_thread(bucket.put_object, object_key, res.content, headers=headers)
+        await asyncio.to_thread(bucket.put_object, object_key, body, headers=headers)
         return object_key
 
 

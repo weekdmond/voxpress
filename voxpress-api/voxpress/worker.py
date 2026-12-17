@@ -8,35 +8,29 @@ import time
 from dataclasses import dataclass
 from uuid import UUID
 
+import httpx
+
 from voxpress.config import settings
 from voxpress.creator_refresh import CreatorRefreshScheduler
 from voxpress.auth import active_tenants, prune_auth_history
-from voxpress.tenancy import tenant_scope, require_tenant
+from voxpress.tenancy import attempt_media_scope, tenant_scope, require_tenant
 from voxpress.db import session_scope
-from voxpress.models import Creator, SettingEntry, Task
+from voxpress.models import Creator, SettingEntry, Task, TaskArtifact
 from voxpress.pipeline import runner
 from voxpress.task_store import (
     cancel_task as cancel_task_record,
     claim_next_task,
-    clear_artifact,
-    finish_stage_run,
     heartbeat,
-    load_artifact,
-    mark_task_done,
+    LeaseLost,
     mark_task_failed,
-    queue_next_stage,
-    save_organized_artifact,
-    start_stage_run,
+    record_usage,
+    stage_result,
     update_task_progress,
 )
-from voxpress.task_metrics import asr_usage
+from voxpress.task_metrics import asr_usage, report_model_usage, usage_bundle
 
 logger = logging.getLogger(__name__)
 _DYNAMIC_LLM_CONCURRENCY_MAX = 20
-
-
-class LeaseLost(RuntimeError):
-    pass
 
 
 class CreatorStoppedDuringRun(RuntimeError):
@@ -96,20 +90,14 @@ class LeaseHeartbeater:
 
     async def _run(self) -> None:
         while True:
-            await asyncio.sleep(settings.task_heartbeat_seconds)
+            await asyncio.sleep(min(settings.task_heartbeat_seconds, settings.task_lease_seconds / 3))
             alive = await heartbeat(self.task_id, lease_owner=self.lease_owner)
             if not alive:
                 self.lost.set()
                 return
 
 
-async def _ensure_progress(task_id: UUID, lease_owner: str, **kwargs) -> None:
-    ok = await update_task_progress(task_id, lease_owner=lease_owner, **kwargs)
-    if not ok:
-        raise LeaseLost(f"task {task_id} lost lease before progress update")
-
-
-async def _cancel_if_creator_stopped(task_id: UUID) -> None:
+async def _cancel_if_creator_stopped(task_id: UUID, lease_owner: str) -> None:
     async with session_scope() as s:
         task = await s.get(Task, task_id)
         if task is None or task.creator_id is None:
@@ -118,28 +106,8 @@ async def _cancel_if_creator_stopped(task_id: UUID) -> None:
         if creator is None or creator.processing_stopped_at is None:
             return
         detail = f"来源已暂停同步 · {creator.name}"
-    await cancel_task_record(task_id, detail=detail)
+    await cancel_task_record(task_id, detail=detail, lease_owner=lease_owner)
     raise CreatorStoppedDuringRun(detail)
-
-
-async def _advance(
-    task_id: UUID, lease_owner: str, *, stage: str, progress: int, detail: str
-) -> None:
-    ok = await queue_next_stage(
-        task_id,
-        lease_owner=lease_owner,
-        next_stage=stage,
-        progress=progress,
-        detail=detail,
-    )
-    if not ok:
-        raise LeaseLost(f"task {task_id} lost lease before stage transition")
-
-
-async def _complete(task_id: UUID, lease_owner: str, article_id) -> None:
-    ok = await mark_task_done(task_id, lease_owner=lease_owner, article_id=article_id)
-    if not ok:
-        raise LeaseLost(f"task {task_id} lost lease before completion")
 
 
 def _download_stage_labels(platform: str) -> tuple[str, str, str]:
@@ -151,93 +119,74 @@ def _download_stage_labels(platform: str) -> tuple[str, str, str]:
 async def _process_download(task_id: UUID, lease_owner: str) -> None:
     platform = await runner.task_platform(task_id)
     provider, model, start_detail = _download_stage_labels(platform)
-    await start_stage_run(
+    await update_task_progress(
         task_id,
         lease_owner=lease_owner,
         stage="download",
         provider=provider,
         model=model,
+        progress=5,
         detail=start_detail,
     )
-    await _ensure_progress(task_id, lease_owner, progress=5, detail=start_detail, eta_sec=None)
     meta = await runner.download_stage(task_id)
-    await _cancel_if_creator_stopped(task_id)
+    await _cancel_if_creator_stopped(task_id, lease_owner)
     detail = "元信息读取完成" if meta.platform == "youtube" else "下载完成 · 已抽取音频"
     if meta.audio_object_key:
         detail = f"{detail} · 已归档音频"
-    await finish_stage_run(
+    async with stage_result(
         task_id,
-        lease_owner=lease_owner,
-        stage="download",
-        status="done",
-        provider=provider,
-        model=model,
+        lease_owner,
+        "download",
+        next_stage="transcribe",
+        progress=40,
         detail=detail,
-    )
-    await _advance(task_id, lease_owner, stage="transcribe", progress=40, detail=detail)
+    ) as (s, task):
+        await runner.save_extraction(s, task, meta)
 
 
 async def _process_transcribe(task_id: UUID, lease_owner: str, hb: LeaseHeartbeater) -> None:
-    whisper_model = await runner.current_whisper_model()
-    whisper_language = await runner.current_whisper_language()
-    await start_stage_run(
+    model = await runner.current_whisper_model()
+    language = await runner.current_whisper_language()
+    provider = "stub" if settings.pipeline == "stub" else "dashscope"
+    await update_task_progress(
         task_id,
         lease_owner=lease_owner,
         stage="transcribe",
-        provider="dashscope",
-        model=whisper_model,
-        detail=await runner.current_whisper_label(),
-    )
-    await _ensure_progress(
-        task_id,
-        lease_owner,
+        provider=provider,
+        model=model,
         progress=45,
         detail=await runner.current_whisper_label(),
-        eta_sec=None,
     )
-    transcript = await runner.transcribe_inline(task_id)
+    transcript = await runner.transcribe_inline(task_id, lease_owner)
     if hb.lost.is_set():
         raise LeaseLost(f"task {task_id} lost lease while transcribing")
-    initial_prompt_used = await runner.build_initial_prompt(task_id)
-    await runner.save_transcript_stage(
-        task_id,
-        transcript,
-        initial_prompt_used=initial_prompt_used,
-        whisper_model=whisper_model,
-        whisper_language=whisper_language,
-    )
-    usage = asr_usage(whisper_model, duration_sec=await runner.task_duration_sec(task_id))
-    done_detail = _transcribe_done_detail(transcript)
-    await finish_stage_run(
-        task_id,
-        lease_owner=lease_owner,
-        stage="transcribe",
-        status="done",
-        provider="dashscope",
-        model=whisper_model,
-        detail=done_detail,
-        input_tokens=int(usage["input_tokens"]),
-        output_tokens=int(usage["output_tokens"]),
-        total_tokens=int(usage["total_tokens"]),
-        cost_cny=float(usage["cost_cny"]),
-    )
-    if not await runner.auto_correct_enabled():
-        await runner.mark_correct_skipped(task_id)
-        await _advance(
-            task_id,
-            lease_owner,
-            stage="organize",
-            progress=68,
-            detail=f"{done_detail} · 跳过纠错",
-        )
-        return
-    await _advance(
+    if transcript.source == "youtube_subtitle":
+        provider, model = "youtube", "youtube_subtitle"
+    elif provider == "dashscope":
+        usage = asr_usage(model, duration_sec=await runner.task_duration_sec(task_id))
+        await record_usage(task_id, lease_owner, "transcribe", usage)
+    prompt = None if provider == "youtube" else await runner.build_initial_prompt(task_id)
+    correct = await runner.auto_correct_enabled()
+    detail = _transcribe_done_detail(transcript)
+    async with stage_result(
         task_id,
         lease_owner,
-        stage="correct",
-        progress=58,
-        detail=done_detail,
-    )
+        "transcribe",
+        next_stage="correct" if correct else "organize",
+        progress=58 if correct else 68,
+        provider=provider,
+        model=model,
+        detail=detail if correct else f"{detail} · 跳过纠错",
+    ) as (s, task):
+        await runner.save_transcript_stage(
+            s,
+            task,
+            transcript,
+            initial_prompt_used=prompt,
+            whisper_model=model,
+            whisper_language=language,
+            skip_correction=not correct,
+        )
 
 
 def _transcribe_done_detail(transcript) -> str:
@@ -249,124 +198,116 @@ def _transcribe_done_detail(transcript) -> str:
     return f"转写完成 · {len(transcript.segments)} 段"
 
 
+async def _model_stage(task_id: UUID, lease_owner: str, stage: str, process) -> dict:
+    recorded = False
+
+    async def checkpoint(usage: dict) -> None:
+        nonlocal recorded
+        await record_usage(task_id, lease_owner, stage, usage)
+        recorded = True
+
+    with report_model_usage(checkpoint):
+        result = await process(task_id)
+    # Backends without per-call reporting may return an aggregate instead.
+    if not recorded and result.get("_usage"):
+        await checkpoint(result["_usage"])
+    elif not recorded and settings.pipeline == "real":
+        await checkpoint(usage_bundle(cost_pending=True))
+    return result
+
+
 async def _process_correct(task_id: UUID, lease_owner: str) -> None:
-    corrector_model = await runner.current_corrector_model()
-    await start_stage_run(
+    model = await runner.current_corrector_model()
+    await update_task_progress(
         task_id,
         lease_owner=lease_owner,
         stage="correct",
         provider="dashscope",
-        model=corrector_model,
-        detail=await runner.current_corrector_label(),
-    )
-    await _ensure_progress(
-        task_id,
-        lease_owner,
+        model=model,
         progress=62,
         detail=await runner.current_corrector_label(),
-        eta_sec=None,
     )
-    result = await runner.correct_stage(task_id)
+    result = await _model_stage(task_id, lease_owner, "correct", runner.correct_stage)
     corrections = result.get("corrections") or []
     status = str(result.get("correction_status") or "ok")
-    usage = result.get("_usage") or {}
-    await finish_stage_run(
-        task_id,
-        lease_owner=lease_owner,
-        stage="correct",
-        status="done" if status in {"ok", "skipped"} else "failed",
-        provider="dashscope",
-        model=str(result.get("corrector_model") or corrector_model),
-        detail=(
-            f"纠错完成 · {len(corrections)} 处修正" if status == "ok" else "纠错跳过 · 已降级原稿"
-        ),
-        error=None if status in {"ok", "skipped"} else "已降级使用原始逐字稿",
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-        total_tokens=int(usage.get("total_tokens") or 0),
-        cost_cny=float(usage.get("cost_cny") or 0.0),
-    )
-    await _advance(
+    async with stage_result(
         task_id,
         lease_owner,
-        stage="organize",
+        "correct",
+        next_stage="organize",
         progress=72,
-        detail=(
-            f"纠错完成 · {len(corrections)} 处修正" if status == "ok" else "纠错跳过 · 已降级原稿"
-        ),
-    )
+        model=str(result.get("corrector_model") or model),
+        detail=f"纠错完成 · {len(corrections)} 处修正"
+        if status == "ok"
+        else "纠错跳过 · 已降级原稿",
+        error=None if status in {"ok", "skipped"} else "已降级使用原始逐字稿",
+    ) as (s, task):
+        await runner.save_correction(s, task, result)
 
 
 async def _process_organize(task_id: UUID, lease_owner: str) -> None:
-    llm_model = await runner.current_llm_model()
-    await start_stage_run(
+    model = await runner.current_llm_model()
+    await update_task_progress(
         task_id,
         lease_owner=lease_owner,
         stage="organize",
-        provider="dashscope",
-        model=llm_model,
-        detail=await runner.current_llm_label(),
-    )
-    await _ensure_progress(
-        task_id,
-        lease_owner,
+        provider="stub" if settings.pipeline == "stub" else "dashscope",
+        model=model,
         progress=78,
         detail=await runner.current_llm_label(),
-        eta_sec=None,
     )
-    organized = await runner.organize_stage(task_id)
-    await save_organized_artifact(task_id, organized)
-    usage = organized.get("_usage") or {}
-    await finish_stage_run(
+    organized = await _model_stage(task_id, lease_owner, "organize", runner.organize_stage)
+    async with stage_result(
         task_id,
-        lease_owner=lease_owner,
-        stage="organize",
-        status="done",
-        provider="dashscope",
-        model=str(organized.get("_primary_model") or llm_model),
+        lease_owner,
+        "organize",
+        next_stage="save",
+        progress=92,
+        model=str(organized.get("_primary_model") or model),
         detail="整理完成",
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-        total_tokens=int(usage.get("total_tokens") or 0),
-        cost_cny=float(usage.get("cost_cny") or 0.0),
-    )
-    await _advance(task_id, lease_owner, stage="save", progress=92, detail="整理完成")
+    ) as (s, task):
+        artifact = await s.get(TaskArtifact, task.id)
+        if artifact is None:
+            artifact = TaskArtifact(task_id=task.id)
+            s.add(artifact)
+        artifact.organized = organized
 
 
 async def _process_save(task_id: UUID, lease_owner: str) -> None:
-    await start_stage_run(
+    await update_task_progress(
         task_id,
         lease_owner=lease_owner,
         stage="save",
         provider="database",
         model=None,
+        progress=92,
         detail="写入数据库",
     )
-    artifact = await load_artifact(task_id)
-    if not artifact.organized:
-        raise RuntimeError("任务中间产物缺失，无法保存文章")
-    await _ensure_progress(task_id, lease_owner, progress=92, detail="写入数据库", eta_sec=None)
-    article_id = await runner.save_stage(task_id, organized=artifact.organized)
-    await clear_artifact(task_id)
-    await finish_stage_run(
+    async with stage_result(
         task_id,
-        lease_owner=lease_owner,
-        stage="save",
-        status="done",
-        provider="database",
-        detail="写入数据库",
-    )
-    await _complete(task_id, lease_owner, article_id)
+        lease_owner,
+        "save",
+        next_stage=None,
+        progress=100,
+        detail="完成",
+    ) as (s, task):
+        artifact = await s.get(TaskArtifact, task.id)
+        if not artifact or not artifact.organized:
+            raise RuntimeError("任务中间产物缺失，无法保存文章")
+        task.article_id = await runner.save_stage(s, task, organized=artifact.organized)
+        await s.delete(artifact)
 
 
 async def _run_claimed_task(stage: str, task_id: UUID, lease_owner: str) -> None:
     try:
         async with LeaseHeartbeater(task_id, lease_owner) as hb:
-            await _cancel_if_creator_stopped(task_id)
+            await _cancel_if_creator_stopped(task_id, lease_owner)
             if stage == "download":
-                await _process_download(task_id, lease_owner)
+                with attempt_media_scope(settings.tenant_audio_dir, settings.tenant_video_dir):
+                    await _process_download(task_id, lease_owner)
             elif stage == "transcribe":
-                await _process_transcribe(task_id, lease_owner, hb)
+                with attempt_media_scope(settings.tenant_audio_dir, settings.tenant_video_dir):
+                    await _process_transcribe(task_id, lease_owner, hb)
             elif stage == "correct":
                 await _process_correct(task_id, lease_owner)
             elif stage == "organize":
@@ -381,7 +322,14 @@ async def _run_claimed_task(stage: str, task_id: UUID, lease_owner: str) -> None
         logger.info("task %s canceled because creator is stopped", task_id)
     except Exception as exc:  # noqa: BLE001
         logger.exception("task %s failed at stage %s", task_id, stage)
-        await mark_task_failed(task_id, lease_owner=lease_owner, error=str(exc))
+        # A failed download connection is safe to repeat. Do not replay model
+        # submissions on a timeout when the provider may already be billing.
+        retryable = stage == "download" and isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout)
+        )
+        await mark_task_failed(
+            task_id, lease_owner=lease_owner, error=str(exc), retryable=retryable
+        )
 
 
 async def _run_with_origin(stage, claimed):

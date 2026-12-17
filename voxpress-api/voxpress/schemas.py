@@ -177,6 +177,7 @@ class ArticleOut(BaseModel):
     likes_snapshot: int
     duration_sec: int = 0
     cost_cny: float = 0
+    cost_pending: bool = False
     published_at: datetime
     created_at: datetime
     updated_at: datetime
@@ -326,12 +327,14 @@ class TaskOut(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
     cost_cny: float = 0
+    cost_pending: bool = False
     started_at: datetime
     updated_at: datetime
     finished_at: datetime | None = None
 
 
 class TaskStageRunOut(BaseModel):
+    attempt: int = 1
     stage: TaskStage
     status: Literal["queued", "running", "done", "failed", "canceled", "skipped"]
     provider: str | None = None
@@ -343,6 +346,7 @@ class TaskStageRunOut(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
     cost_cny: float = 0
+    cost_pending: bool = False
     detail: str | None = None
     error: str | None = None
 
@@ -358,6 +362,7 @@ class TaskSummaryOut(BaseModel):
     today_tasks: int
     today_success_rate: float
     today_cost_cny: float
+    today_cost_pending: bool = False
     today_total_tokens: int
     avg_elapsed_ms: int
     status_counts: dict[str, int]

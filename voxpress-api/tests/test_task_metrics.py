@@ -23,12 +23,14 @@ def test_llm_usage_from_dashscope_versioned_model() -> None:
     assert usage["cost_cny"] == 0.0250
 
 
-def test_llm_usage_from_dashscope_unknown_model_zero_cost() -> None:
-    usage = llm_usage_from_dashscope("unknown-model", {"prompt_tokens": 120, "completion_tokens": 30})
+def test_llm_usage_from_dashscope_unknown_model_pending() -> None:
+    usage = llm_usage_from_dashscope(
+        "unknown-model", {"prompt_tokens": 120, "completion_tokens": 30}
+    )
     assert usage["input_tokens"] == 120
     assert usage["output_tokens"] == 30
     assert usage["total_tokens"] == 150
-    assert usage["cost_cny"] == 0.0
+    assert usage["cost_pending"] is True
 
 
 def test_asr_usage_uses_duration_seconds() -> None:
@@ -49,4 +51,17 @@ def test_merge_usage_sums_values() -> None:
         "output_tokens": 30,
         "total_tokens": 180,
         "cost_cny": 0.12,
+        "cost_pending": False,
     }
+
+
+def test_missing_prices_and_incomplete_usage_preserve_known_subtotals():
+    for usage in [
+        asr_usage("unknown", duration_sec=300),
+        asr_usage("qwen3-asr-flash-filetrans", duration_sec=0),
+        llm_usage_from_dashscope("qwen3.6-plus", {"total_tokens": 10}),
+        llm_usage_from_dashscope("qwen3.6-plus", None),
+    ]:
+        merged = merge_usage(usage, {"cost_cny": 0.12})
+        assert merged["cost_pending"] is True
+        assert merged["cost_cny"] == 0.12

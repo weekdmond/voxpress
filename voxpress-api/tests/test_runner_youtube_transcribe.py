@@ -45,14 +45,14 @@ async def test_youtube_transcribe_prefers_subtitles_without_preparing_audio(monk
         assert url == source_url
         return transcript
 
-    async def fail_prepare_audio(_task_id):
+    async def fail_prepare_audio(_task_id, _owner):
         raise AssertionError("prepare_audio should not run when YouTube subtitles are available")
 
     monkeypatch.setattr(runner, "_load_video_context", fake_load_video_context)
     monkeypatch.setattr("voxpress.pipeline.youtube_ytdlp.fetch_transcript", fake_fetch_transcript)
     monkeypatch.setattr(runner, "prepare_audio", fail_prepare_audio)
 
-    assert await runner.transcribe_inline(uuid4()) is transcript
+    assert await runner.transcribe_inline(uuid4(), "test-owner") is transcript
 
 
 async def test_youtube_transcribe_falls_back_to_audio_when_subtitles_missing(monkeypatch, tmp_path) -> None:
@@ -68,11 +68,11 @@ async def test_youtube_transcribe_falls_back_to_audio_when_subtitles_missing(mon
     async def fake_fetch_transcript(_url: str):
         return None
 
-    async def fake_prepare_audio(_task_id):
+    async def fake_prepare_audio(_task_id, _owner):
         calls.append("prepare_audio")
         return tmp_path / "youtube.m4a"
 
-    async def fake_set_task_detail(_task_id, detail: str):
+    async def fake_set_task_detail(_task_id, _owner, detail: str):
         calls.append(detail)
 
     class FakeTranscriber:
@@ -101,7 +101,7 @@ async def test_youtube_transcribe_falls_back_to_audio_when_subtitles_missing(mon
     monkeypatch.setattr(runner, "build_initial_prompt", fake_build_initial_prompt)
     monkeypatch.setattr(runner_module.media_store, "is_enabled", fake_media_store_disabled)
 
-    transcript = await runner.transcribe_inline(uuid4())
+    transcript = await runner.transcribe_inline(uuid4(), "test-owner")
 
     assert transcript.raw_text == "音频兜底"
     assert transcript.source == "youtube_audio_fallback"
@@ -126,12 +126,12 @@ async def test_youtube_audio_fallback_archives_audio_without_shadowing_key_build
     async def fake_fetch_transcript(_url: str):
         return None
 
-    async def fake_prepare_audio(_task_id):
+    async def fake_prepare_audio(_task_id, _owner):
         path = tmp_path / "youtube.m4a"
         path.write_bytes(b"audio")
         return path
 
-    async def fake_set_task_detail(_task_id, detail: str):
+    async def fake_set_task_detail(_task_id, _owner, detail: str):
         calls.append(detail)
 
     class FakeSession:
@@ -174,9 +174,13 @@ async def test_youtube_audio_fallback_archives_audio_without_shadowing_key_build
     monkeypatch.setattr(runner, "current_whisper_language", fake_current_whisper_language)
     monkeypatch.setattr(runner, "build_initial_prompt", fake_build_initial_prompt)
     monkeypatch.setattr(runner_module, "media_store", FakeMediaStore())
+    async def fake_require_lease(_session, _task_id, owner, stage):
+        assert owner == "test-owner" and stage == "transcribe"
+
+    monkeypatch.setattr(runner_module, "require_lease", fake_require_lease)
     monkeypatch.setattr(runner_module, "session_scope", lambda: FakeSessionScope())
 
-    transcript = await runner.transcribe_inline(uuid4())
+    transcript = await runner.transcribe_inline(uuid4(), "test-owner")
 
     assert transcript.raw_text == "音频兜底"
     assert calls == [
@@ -195,7 +199,7 @@ async def test_youtube_transcribe_surfaces_subtitle_fetch_error_when_audio_disab
     async def fake_fetch_transcript(_url: str):
         raise YouTubeTranscriptError("YouTube 字幕读取失败: Requested format is not available")
 
-    async def fail_prepare_audio(_task_id):
+    async def fail_prepare_audio(_task_id, _owner):
         raise AssertionError("prepare_audio should not run when subtitle fetch fails by default")
 
     monkeypatch.setattr(runner, "_load_video_context", fake_load_video_context)
@@ -204,4 +208,4 @@ async def test_youtube_transcribe_surfaces_subtitle_fetch_error_when_audio_disab
     monkeypatch.setattr(runner_module.app_settings, "youtube_audio_enabled", False)
 
     with pytest.raises(YouTubeTranscriptError, match="字幕读取失败"):
-        await runner.transcribe_inline(uuid4())
+        await runner.transcribe_inline(uuid4(), "test-owner")

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
+import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +26,8 @@ from voxpress.runtime_settings import (
     load_topic_taxonomy_runtime_settings,
 )
 from voxpress.task_metrics import merge_usage
+from voxpress.task_store import LeaseLost, require_lease
+from voxpress.tenancy import tenant_media_root
 from voxpress.topic_taxonomy import clean_keyword_tags
 
 logger = logging.getLogger(__name__)
@@ -215,23 +219,19 @@ class TaskRunner:
             meta = await extractor.extract(url)
             await self._archive_media(meta)
 
-        async with session_scope() as s:
-            task = await s.get(Task, task_id)
-            if task is None:
-                raise RuntimeError(f"task {task_id} missing at save")
-            meta = await self._pin_creator_context(s, task, meta)
-            creator = await self._upsert_creator(s, meta)
-            video = await self._upsert_video(s, meta, creator.id)
-            task.creator_id = creator.id
-            task.video_id = video.id
-            task.title_guess = meta.title
-            await s.flush()
-
         return meta
 
-    async def prepare_audio(self, task_id: UUID) -> Path:
+    async def save_extraction(self, s: AsyncSession, task: Task, meta: ExtractorResult) -> None:
+        meta = await self._pin_creator_context(s, task, meta)
+        creator = await self._upsert_creator(s, meta)
+        video = await self._upsert_video(s, meta, creator.id)
+        task.creator_id = creator.id
+        task.video_id = video.id
+        task.title_guess = meta.title
+
+    async def prepare_audio(self, task_id: UUID, lease_owner: str) -> Path:
         ctx = await self._load_video_context(task_id)
-        local_audio = self._find_local_audio(ctx.video.id)
+        local_audio = await asyncio.to_thread(self._find_local_audio, ctx.video.id)
         if local_audio is not None:
             return local_audio
 
@@ -256,33 +256,16 @@ class TaskRunner:
             from voxpress.pipeline.youtube_ytdlp import extract_audio as extract_youtube_audio
 
             meta = await extract_youtube_audio(ctx.task.source_url)
-            await self._archive_media(meta, keep_audio=True)
-            async with session_scope() as s:
-                task = await s.get(Task, task_id)
-                if task is not None:
-                    meta = await self._pin_creator_context(s, task, meta)
-                    creator = await self._upsert_creator(s, meta)
-                    video = await self._upsert_video(s, meta, creator.id)
-                    task.creator_id = creator.id
-                    task.video_id = video.id
-                    task.title_guess = meta.title
-            return meta.audio_path
-
-        extractor = await self._extractor_for_task(ctx.task)
-        meta = await extractor.extract(ctx.task.source_url)
+        else:
+            extractor = await self._extractor_for_task(ctx.task)
+            meta = await extractor.extract(ctx.task.source_url)
         await self._archive_media(meta, keep_audio=True)
         async with session_scope() as s:
-            task = await s.get(Task, task_id)
-            if task is not None:
-                meta = await self._pin_creator_context(s, task, meta)
-                creator = await self._upsert_creator(s, meta)
-                video = await self._upsert_video(s, meta, creator.id)
-                task.creator_id = creator.id
-                task.video_id = video.id
-                task.title_guess = meta.title
+            task = await require_lease(s, task_id, lease_owner, "transcribe")
+            await self.save_extraction(s, task, meta)
         return meta.audio_path
 
-    async def transcribe_inline(self, task_id: UUID) -> TranscriptResult:
+    async def transcribe_inline(self, task_id: UUID, lease_owner: str) -> TranscriptResult:
         ctx = await self._load_video_context(task_id)
         youtube_audio_fallback = False
         if ctx.creator.platform == "youtube":
@@ -300,9 +283,9 @@ class TaskRunner:
             if not app_settings.youtube_audio_enabled:
                 raise RuntimeError("YouTube 视频没有可用字幕；当前仅使用 YouTube 字幕转写，不会自动下载音频")
             youtube_audio_fallback = True
-            await self._set_task_detail(task_id, "YouTube 未检测到可用字幕，切换音频下载与 ASR 转写")
+            await self._set_task_detail(task_id, lease_owner, "YouTube 未检测到可用字幕，切换音频下载与 ASR 转写")
 
-        audio_path = await self.prepare_audio(task_id)
+        audio_path = await self.prepare_audio(task_id, lease_owner)
         stored_audio_object_key = ctx.video.audio_object_key
         if not stored_audio_object_key:
             async with session_scope() as s:
@@ -324,6 +307,7 @@ class TaskRunner:
             else:
                 if object_key:
                     async with session_scope() as s:
+                        await require_lease(s, task_id, lease_owner, "transcribe")
                         video = await s.get(Video, ctx.video.id)
                         if video is not None:
                             video.audio_object_key = object_key
@@ -344,11 +328,10 @@ class TaskRunner:
                 with contextlib.suppress(OSError):
                     audio_path.unlink()
 
-    async def _set_task_detail(self, task_id: UUID, detail: str) -> None:
+    async def _set_task_detail(self, task_id: UUID, lease_owner: str, detail: str) -> None:
         async with session_scope() as s:
-            task = await s.get(Task, task_id)
-            if task is not None:
-                task.detail = detail
+            task = await require_lease(s, task_id, lease_owner, "transcribe")
+            task.detail = detail
 
     async def build_initial_prompt(self, task_id: UUID) -> str | None:
         if not await self.enable_initial_prompt():
@@ -360,41 +343,28 @@ class TaskRunner:
 
     async def save_transcript_stage(
         self,
-        task_id: UUID,
+        s: AsyncSession,
+        task: Task,
         transcript: TranscriptResult,
         *,
         initial_prompt_used: str | None,
         whisper_model: str,
         whisper_language: str,
+        skip_correction: bool,
     ) -> None:
-        ctx = await self._load_video_context(task_id)
-        payload = [[ts, text] for ts, text in transcript.segments]
-        async with session_scope() as s:
-            row = await s.get(Transcript, ctx.video.id)
-            if row is None:
-                row = Transcript(video_id=ctx.video.id, raw_text=transcript.raw_text, segments=payload)
-                s.add(row)
-            else:
-                row.raw_text = transcript.raw_text
-                row.segments = payload
-            row.initial_prompt_used = initial_prompt_used
-            row.whisper_model = whisper_model
-            row.whisper_language = whisper_language
-            row.corrected_text = None
-            row.corrections = None
-            row.correction_status = "pending"
-            row.corrector_model = None
-
-    async def mark_correct_skipped(self, task_id: UUID) -> None:
-        ctx = await self._load_video_context(task_id)
-        async with session_scope() as s:
-            row = await s.get(Transcript, ctx.video.id)
-            if row is None:
-                raise RuntimeError(f"transcript for video {ctx.video.id} missing")
-            row.corrected_text = row.raw_text
-            row.corrections = []
-            row.correction_status = "skipped"
-            row.corrector_model = None
+        row = await s.get(Transcript, task.video_id)
+        if row is None:
+            row = Transcript(video_id=task.video_id)
+            s.add(row)
+        row.raw_text = transcript.raw_text
+        row.segments = [[ts, text] for ts, text in transcript.segments]
+        row.initial_prompt_used = initial_prompt_used
+        row.whisper_model = whisper_model
+        row.whisper_language = whisper_language
+        row.corrected_text = row.raw_text if skip_correction else None
+        row.corrections = [] if skip_correction else None
+        row.correction_status = "skipped" if skip_correction else "pending"
+        row.corrector_model = None
 
     async def correct_stage(self, task_id: UUID) -> dict[str, Any]:
         ctx = await self._load_video_context(task_id)
@@ -408,6 +378,8 @@ class TaskRunner:
                 title_hint=ctx.video.title,
                 creator_hint=ctx.creator.name,
             )
+        except LeaseLost:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("correct stage failed for %s: %s", ctx.video.id, exc)
             corrected = {
@@ -416,15 +388,16 @@ class TaskRunner:
                 "correction_status": "skipped",
                 "corrector_model": corrector.model,
             }
-        async with session_scope() as s:
-            row = await s.get(Transcript, ctx.video.id)
-            if row is None:
-                raise RuntimeError(f"transcript for video {ctx.video.id} missing")
-            row.corrected_text = str(corrected.get("corrected_text") or transcript.raw_text)
-            row.corrections = corrected.get("corrections") or []
-            row.correction_status = str(corrected.get("correction_status") or "ok")
-            row.corrector_model = str(corrected.get("corrector_model") or "")
         return corrected
+
+    async def save_correction(self, s: AsyncSession, task: Task, corrected: dict) -> None:
+        row = await s.get(Transcript, task.video_id)
+        if row is None:
+            raise RuntimeError(f"transcript for video {task.video_id} missing")
+        row.corrected_text = str(corrected.get("corrected_text") or row.raw_text)
+        row.corrections = corrected.get("corrections") or []
+        row.correction_status = str(corrected.get("correction_status") or "ok")
+        row.corrector_model = str(corrected.get("corrector_model") or "")
 
     async def organize_stage(self, task_id: UUID) -> dict[str, Any]:
         llm = await self._llm_backend()
@@ -460,6 +433,8 @@ class TaskRunner:
                     background_notes.pop("_usage", None)
                     background_notes.pop("_primary_model", None)
                 organized["background_notes"] = background_notes
+            except LeaseLost:
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("background notes generation failed for %s: %s", ctx.video.id, exc)
                 organized["background_notes"] = None
@@ -483,6 +458,8 @@ class TaskRunner:
                 usage = merge_usage(usage, classification.get("_usage"))
             elif isinstance(classification, dict) and classification.get("_usage"):
                 usage = classification.get("_usage")
+        except LeaseLost:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("article classification failed for %s: %s", ctx.video.id, exc)
             organized["topics"] = []
@@ -491,17 +468,6 @@ class TaskRunner:
         if isinstance(organized, dict):
             organized["_usage"] = usage
         return organized
-
-    async def save_stage(
-        self,
-        task_id: UUID,
-        *,
-        organized: dict[str, Any],
-    ) -> UUID:
-        ctx = await self._load_video_context(task_id)
-        meta = self._meta_from_video_context(ctx)
-        transcript = await self._load_transcript(ctx.video.id)
-        return await self._save_article(meta=meta, transcript=transcript, organized=organized)
 
     async def _archive_media(self, meta: ExtractorResult, *, keep_audio: bool = False) -> None:
         media_paths = [path for path in [meta.video_path, meta.audio_path] if path and path.exists()]
@@ -548,23 +514,20 @@ class TaskRunner:
             if creator is None:
                 return None
 
-        local_audio = self._find_local_audio(video.id)
+        # The next stage gets its own directory. Only check availability here,
+        # then download once when the transcriber actually needs audio.
+        local_audio = self._existing_audio(tenant_media_root(app_settings.audio_dir), video.id)
         if local_audio is not None:
             return self._meta_from_cached_video(video=video, creator=creator, audio_path=local_audio)
-
-        if video.audio_object_key and await media_store.is_enabled():
-            app_settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
-            audio_suffix = (
-                video.audio_object_key.rsplit(".", 1)[-1] if "." in video.audio_object_key else "m4a"
-            )
-            audio_path = app_settings.tenant_audio_dir / f"{video.id}.{audio_suffix}"
+        if video.audio_object_key:
             try:
-                await media_store.download_file(video.audio_object_key, path=audio_path)
+                if await media_store.has_object(video.audio_object_key):
+                    return self._meta_from_cached_video(
+                        video=video, creator=creator,
+                        audio_path=app_settings.tenant_audio_dir / f"{video.id}.m4a",
+                    )
             except MediaStoreError as e:
-                logger.warning("restore archived audio failed for %s: %s", video.id, e)
-                return None
-            return self._meta_from_cached_video(video=video, creator=creator, audio_path=audio_path)
-
+                logger.warning("check archived audio failed for %s: %s", video.id, e)
         return None
 
     async def _find_existing_video(self, s: AsyncSession, task: Task) -> Video | None:
@@ -576,12 +539,22 @@ class TaskRunner:
             select(Video).where(Video.source_url == task.source_url).order_by(Video.updated_at.desc()).limit(1)
         )
 
-    def _find_local_audio(self, video_id: str) -> Path | None:
-        app_settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
-        for candidate in sorted(app_settings.tenant_audio_dir.glob(f"{video_id}.*")):
+    @staticmethod
+    def _existing_audio(root: Path, video_id: str) -> Path | None:
+        for candidate in sorted(root.glob(f"{video_id}.*")):
             if candidate.is_file():
                 return candidate
         return None
+
+    def _find_local_audio(self, video_id: str) -> Path | None:
+        target = app_settings.tenant_audio_dir
+        target.mkdir(parents=True, exist_ok=True)
+        root = tenant_media_root(app_settings.audio_dir)
+        candidate = self._existing_audio(root, video_id)
+        if candidate is None or root == target:
+            return candidate
+        # Keep the existing tenant cache read-only. Only clean up the attempt's copy.
+        return shutil.copyfile(candidate, target / candidate.name)
 
     def _meta_from_cached_video(
         self,
@@ -616,12 +589,6 @@ class TaskRunner:
             platform=creator.platform,
         )
 
-    def _meta_from_video_context(self, ctx: VideoContext) -> ExtractorResult:
-        audio_path = self._find_local_audio(ctx.video.id) or (
-            app_settings.tenant_audio_dir / f"{ctx.video.id}.m4a"
-        )
-        return self._meta_from_cached_video(video=ctx.video, creator=ctx.creator, audio_path=audio_path)
-
     async def _load_video_context(self, task_id: UUID) -> VideoContext:
         async with session_scope() as s:
             task = await s.get(Task, task_id)
@@ -641,20 +608,24 @@ class TaskRunner:
         ctx = await self._load_video_context(task_id)
         return int(ctx.video.duration_sec or 0)
 
+    @staticmethod
+    def _segments(row: Transcript) -> list[tuple[int, str]]:
+        segments: list[tuple[int, str]] = []
+        for item in list(row.segments or []):
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                segments.append((int(item[0]), str(item[1])))
+        return segments
+
     async def _load_transcript(self, video_id: str) -> TranscriptContext:
         async with session_scope() as s:
             row = await s.get(Transcript, video_id)
         if row is None:
             raise RuntimeError(f"transcript for video {video_id} missing")
-        segments: list[tuple[int, str]] = []
-        for item in list(row.segments or []):
-            if isinstance(item, (list, tuple)) and len(item) == 2:
-                segments.append((int(item[0]), str(item[1])))
         return TranscriptContext(
             video_id=row.video_id,
             raw_text=row.raw_text,
             corrected_text=row.corrected_text,
-            segments=segments,
+            segments=self._segments(row),
             corrections=[
                 {
                     "from": str(change.get("from") or ""),
@@ -769,54 +740,41 @@ class TaskRunner:
         await s.flush()
         return v
 
-    async def _save_article(
-        self,
-        *,
-        meta: ExtractorResult,
-        transcript: TranscriptContext,
-        organized: dict[str, Any],
-    ) -> UUID:
+    async def save_stage(self, s: AsyncSession, task: Task, *, organized: dict[str, Any]) -> UUID:
+        video = await s.get(Video, task.video_id)
+        transcript = await s.get(Transcript, task.video_id)
+        if video is None or transcript is None:
+            raise RuntimeError("保存文章时缺少视频或逐字稿")
         background_notes = organized.get("background_notes")
         final_md = strip_background_notes_md(str(organized["content_md"]))
         final_html = md_to_html(final_md)
         final_word_count = word_count_cn(final_md)
-        async with session_scope() as s:
-            creator = await s.scalar(
-                select(Creator).where(
-                    Creator.platform == meta.platform, Creator.external_id == meta.creator_external_id
-                )
+        article = await s.scalar(select(Article).where(Article.video_id == video.id))
+        if article is None:
+            article = Article(video_id=video.id, creator_id=video.creator_id)
+            s.add(article)
+        else:
+            await s.execute(
+                delete(TranscriptSegment).where(TranscriptSegment.article_id == article.id)
             )
-            if creator is None:
-                raise RuntimeError(
-                    f"creator {meta.creator_external_id!r} missing at save — upsert didn't run?"
-                )
 
-            article = await s.scalar(select(Article).where(Article.video_id == meta.video_id))
-            if article is None:
-                article = Article(video_id=meta.video_id, creator_id=creator.id)
-                s.add(article)
-            else:
-                await s.execute(
-                    delete(TranscriptSegment).where(TranscriptSegment.article_id == article.id)
-                )
+        article.creator_id = video.creator_id
+        article.title = organized["title"]
+        article.summary = organized["summary"]
+        article.content_md = final_md
+        article.content_html = final_html
+        article.word_count = final_word_count
+        article.tags = organized["tags"]
+        article.topics = list(organized.get("topics") or [])
+        article.entities = dict(organized.get("entities") or {})
+        article.background_notes = background_notes
+        article.likes_snapshot = video.likes
+        article.published_at = video.published_at
+        await s.flush()
 
-            article.creator_id = creator.id
-            article.title = organized["title"]
-            article.summary = organized["summary"]
-            article.content_md = final_md
-            article.content_html = final_html
-            article.word_count = final_word_count
-            article.tags = organized["tags"]
-            article.topics = list(organized.get("topics") or [])
-            article.entities = dict(organized.get("entities") or {})
-            article.background_notes = background_notes
-            article.likes_snapshot = meta.likes
-            article.published_at = _parse_iso(meta.published_at_iso)
-            await s.flush()
-
-            for i, (ts, text) in enumerate(transcript.segments):
-                s.add(TranscriptSegment(article_id=article.id, idx=i, ts_sec=ts, text=text))
-            return article.id
+        for i, (ts, text) in enumerate(self._segments(transcript)):
+            s.add(TranscriptSegment(article_id=article.id, idx=i, ts_sec=ts, text=text))
+        return article.id
 
     async def _load_settings_entry(self, key: str) -> dict | None:
         async with session_scope() as s:
