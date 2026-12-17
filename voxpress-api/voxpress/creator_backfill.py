@@ -47,7 +47,7 @@ async def _load_target(creator_id: int) -> CreatorBackfillTarget:
         creator = await s.scalar(
             select(Creator).where(Creator.id == creator_id).limit(1)
         )
-        if creator is None:
+        if creator is None or creator.platform == "local":
             raise CreatorBackfillNotFound(str(creator_id))
         if creator.processing_stopped_at is not None:
             raise CreatorBackfillStopped(creator.name)

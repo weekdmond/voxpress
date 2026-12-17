@@ -268,8 +268,8 @@ export function ArticlePage() {
               >
                 <span style={{ fontWeight: 600, fontSize: 13.5 }}>{art.source.creator_snapshot.name}</span>
                 <span className="mono" style={{ fontSize: 10.5, color: 'var(--vp-ink-3)' }}>
-                  {formatDuration(art.source.duration_sec)} · {art.word_count} 字 ·{' '}
-                  {new Date(art.published_at).toLocaleDateString('zh-CN')}
+                  {art.source.local ? art.source.local.kind.toUpperCase() : formatDuration(art.source.duration_sec)} · {art.word_count} 字 ·{' '}
+                  {art.published_at ? new Date(art.published_at).toLocaleDateString('zh-CN') : '发布时间未知'}
                 </span>
               </div>
             </>
@@ -432,7 +432,7 @@ export function ArticlePage() {
               backgroundPosition: 'right 10px center',
             }}
           >
-            {REBUILD_STAGE_OPTIONS.map((o) => (
+            {REBUILD_STAGE_OPTIONS.filter((o) => !art.source.local || !['download', 'transcribe'].includes(o.v)).map((o) => (
               <option key={o.v} value={o.v}>
                 {o.label}
               </option>

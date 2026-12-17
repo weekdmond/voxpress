@@ -18,6 +18,7 @@ from sqlalchemy.orm import aliased
 from voxpress.auth import session_is_valid
 from voxpress.db import get_session, session_scope
 from voxpress.errors import CreatorStopped, InvalidUrl, TaskNotFound
+from voxpress.local_sources import is_local, local_stage
 from voxpress.models import Article, Creator, Task, TaskArtifact, TaskStageRun, Transcript, Video
 from voxpress.schemas import (
     Page,
@@ -328,6 +329,14 @@ async def _resolve_rerun_stage(s: AsyncSession, task: Task, mode: str) -> str | 
         artifact = await s.get(TaskArtifact, task.id)
         organized_ready = bool(artifact and artifact.organized)
 
+    if is_local(task.video_id, task.source_url):
+        if mode == "resume" and task.status not in {"failed", "canceled"}:
+            return None
+        requested = {"organize": "organize", "resume": task.stage}.get(mode)
+        if requested == "save" and not organized_ready:
+            requested = "organize"
+        return await local_stage(s, task.video_id, requested, enqueue=True)
+
     if mode == "full":
         return "download"
     if mode == "organize":
@@ -553,7 +562,7 @@ async def create_batch(payload: TaskBatchIn, s: AsyncSession = Depends(get_sessi
     created: list[Task] = []
     for vid in video_ids:
         v = found.get(vid)
-        if not v or v.creator_id in stopped_creator_ids:
+        if not v or v.creator_id in stopped_creator_ids or is_local(v.id, v.source_url):
             continue
         task = await _create_task(
             s,
@@ -578,7 +587,7 @@ async def rerun_tasks(payload: TaskRerunIn, s: AsyncSession = Depends(get_sessio
     task_map = {task.id: task for task in rows}
     created: list[UUID] = []
     skipped: list[UUID] = []
-    for task_id in payload.task_ids:
+    for task_id in dict.fromkeys(payload.task_ids):
         task = task_map.get(task_id)
         if task is None:
             skipped.append(task_id)

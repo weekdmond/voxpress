@@ -1,5 +1,5 @@
 export type ISO8601 = string;
-export type Platform = 'douyin' | 'youtube';
+export type Platform = 'douyin' | 'youtube' | 'local';
 
 export interface Page<T> {
   items: T[];
@@ -66,7 +66,7 @@ export interface Video {
   comments: number;
   shares: number;
   collects: number;
-  published_at: ISO8601;
+  published_at: ISO8601 | null;
   updated_at: ISO8601;
   cover_url: string | null;
   source_url: string;
@@ -99,7 +99,7 @@ export interface Article {
   duration_sec?: number;
   cost_pending?: boolean;
   cost_cny?: number;
-  published_at: ISO8601;
+  published_at: ISO8601 | null;
   created_at: ISO8601;
   updated_at: ISO8601;
 }
@@ -150,7 +150,30 @@ export interface BackgroundNotes {
   context?: string;
 }
 
+export interface LocalSource {
+  video_id: string;
+  filename: string;
+  kind: 'txt' | 'srt' | 'vtt';
+  sha256: string;
+  parser_version: number;
+  segment_count: number;
+  character_count: number;
+  initial_stage: 'correct' | 'organize';
+  authorization: string;
+  imported_at: ISO8601;
+}
+
+export interface ImportRecord extends LocalSource {
+  article_id: string | null;
+  task_id: string | null;
+  status: Task['status'] | null;
+  stage: Task['stage'] | null;
+  progress: number | null;
+  error: string | null;
+}
+
 export interface ArticleSource {
+  local?: LocalSource | null;
   platform: Platform;
   source_url: string;
   media_url?: string | null;
@@ -174,7 +197,13 @@ export interface ArticleSource {
 }
 
 export interface TranscriptSegment {
-  ts_sec: number;
+  ts_sec: number | null;
+  number?: number | null;
+  cue?: string | null;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  char_start?: number | null;
+  char_end?: number | null;
   text: string;
 }
 

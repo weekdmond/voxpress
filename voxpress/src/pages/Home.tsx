@@ -167,7 +167,7 @@ export function HomePage() {
   const running = useRunningTasks();
   const { data: recentPage } = useQuery({
     queryKey: ['articles', 'recent', 6],
-    queryFn: () => api.get<ApiPage<Article>>('/api/articles?limit=6'),
+    queryFn: () => api.get<ApiPage<Article>>('/api/articles?limit=6&sort=updated_at:desc'),
   });
   const { data: creatorsPage } = useQuery({
     queryKey: ['creators', 'map'],
@@ -288,12 +288,16 @@ export function HomePage() {
       />
 
       <section className={s.submit}>
+        <div className={s.sourceTabs}>
+          <strong>公共链接</strong>
+          <Link to="/imports"><Icon name="doc" size={15} /> 导入本地文件 <span>TXT · SRT · VTT</span></Link>
+        </div>
         <div className={s.submitBar}>
           <Input
             size="lg"
             mono
             wrapClassName={s.submitInput}
-            placeholder="导入你的视频、音频、字幕或公共链接 · 回车提交"
+            placeholder="粘贴抖音、YouTube 链接或分享文案"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             onKeyDown={(e) => {

@@ -17,7 +17,7 @@ export function ArtCard({ article, creatorName, creatorInitial }: ArtCardProps) 
         <Avatar size="xs" id={article.creator_id} initial={creatorInitial} />
         <span className={s.headName}>{creatorName}</span>
         <span>·</span>
-        <span>{formatRelative(article.published_at)}</span>
+        <span>{article.published_at ? formatRelative(article.published_at) : `生成于${formatRelative(article.created_at)}`}</span>
       </div>
       <h3 className={s.title}>{article.title}</h3>
       <div className={s.foot}>

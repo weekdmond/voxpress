@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from voxpress.config import settings as app_settings
 from voxpress.db import session_scope
+from voxpress.local_sources import is_local
 from voxpress.markdown import md_to_html, strip_background_notes_md, word_count_cn
 from voxpress.media_store import MediaStoreError, audio_object_key, media_store, video_object_key
 from voxpress.models import Article, Creator, SettingEntry, Task, Transcript, TranscriptSegment, Video
@@ -211,6 +212,8 @@ class TaskRunner:
             task = await s.get(Task, task_id)
             if task is None:
                 raise RuntimeError(f"task {task_id} missing")
+            if is_local(task.video_id, task.source_url):
+                raise RuntimeError("本地文本不支持平台下载")
             url = task.source_url
 
         meta = await self._restore_cached_extract(task_id)
@@ -267,6 +270,8 @@ class TaskRunner:
 
     async def transcribe_inline(self, task_id: UUID, lease_owner: str) -> TranscriptResult:
         ctx = await self._load_video_context(task_id)
+        if is_local(ctx.task.video_id, ctx.task.source_url):
+            raise RuntimeError("本地文本不支持音频转写")
         youtube_audio_fallback = False
         if ctx.creator.platform == "youtube":
             from voxpress.pipeline.youtube_ytdlp import YouTubeTranscriptError, fetch_transcript
@@ -371,6 +376,11 @@ class TaskRunner:
         transcript = await self._load_transcript(ctx.video.id)
         if not transcript.raw_text:
             raise RuntimeError("逐字稿为空，无法纠错")
+        if app_settings.pipeline == "stub":
+            return {
+                "corrected_text": transcript.raw_text, "corrections": [],
+                "correction_status": "skipped", "corrector_model": "stub",
+            }
         corrector = await self._corrector_backend()
         try:
             corrected = await corrector.correct(

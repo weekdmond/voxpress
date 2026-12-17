@@ -93,7 +93,7 @@ export function Sidebar() {
           {recent.map((c) => (
             <NavLink
               key={c.id}
-              to={`/library/${c.id}`}
+              to={c.platform === 'local' ? '/imports' : `/library/${c.id}`}
               className={s.creator}
             >
               <Avatar size="sm" id={c.id} initial={c.initial} src={c.avatar_url} />

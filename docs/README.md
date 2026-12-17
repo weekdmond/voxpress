@@ -8,7 +8,7 @@
 - [模拟交付样章](./examples/quotation/README.md) · 《如何给新客户报价》的目录、正文、来源附录、审校记录和三份虚构课程材料。可用于导入与核稿演练。
 - [项目整体规划](./PROJECT_PLAN.md) · 90 天四阶段计划、[质量验收](./PROJECT_PLAN.md#quality)、[工程风险台账](./PROJECT_PLAN.md#backlog)与订单复盘。
 - [市场与竞品调研](./MARKET_RESEARCH.md) · 直接成书竞品、相邻工具、人工替代方案、盲审方法和[订单成本测算](./MARKET_RESEARCH.md#order-cost)。
-- [本地素材导入与 Folios 章节溯源提案](./upgrades/2026-12-15-source-backed-folios.md) · 来源版本、章节修订、引用和交付回归场景，尚未实施。
+- [本地素材导入与 Folios 章节溯源提案](./upgrades/2026-12-15-source-backed-folios.md) · [文本导入](./upgrades/2026-12-17-local-text-imports.md)已在本地验证，章节修订、引用与交付仍待实施。
 - [品牌与视觉文案规范](../SPEECHFOLIO_BRAND.md)：SpeechFolio 命名体系、文案库、模块术语与合规提示词。
 
 ## 2. 架构与子工程文档
@@ -29,6 +29,7 @@
 
 所有涉及数据库 Schema、AI 管线策略、Prompt/Taxonomy、后台定时任务或核心交互的升级均记录在 [UPGRADES.md](./UPGRADES.md)：
 
+- [2026-12-17 本地文本导入与原稿核对（本地验证）](./upgrades/2026-12-17-local-text-imports.md)
 - [2026-12-17 任务 CSV 导出与写请求来源校验（本地验证）](./upgrades/2026-12-17-task-export-and-origin.md)
 - [2026-12-15 本地素材导入与 Folios 章节溯源（提案）](./upgrades/2026-12-15-source-backed-folios.md)
 - [2026-12-04 MonoCloud 官方客户端代理链路恢复](./upgrades/2026-12-04-monocloud-official-client.md)

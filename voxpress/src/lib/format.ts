@@ -48,13 +48,15 @@ export function formatRelative(iso: string): string {
   return `${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
-export function formatDate(iso: string): string {
+export function formatDate(iso: string | null): string {
+  if (!iso) return '未知';
   const d = new Date(iso);
   if (isUnknownDate(d)) return '未知';
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-export function formatDateTime(iso: string): string {
+export function formatDateTime(iso: string | null): string {
+  if (!iso) return '未知';
   const d = new Date(iso);
   if (isUnknownDate(d)) return '未知';
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -88,4 +90,9 @@ export function firstGrapheme(s: string): string {
 export function formatCost(amount?: number | null, pending = false, digits = 3): string {
   if (!amount && pending) return '待核';
   return `¥${(amount ?? 0).toFixed(digits)}${pending ? ' + 待核' : ''}`;
+}
+
+export function formatCueTime(ms: number): string {
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${two(Math.floor(ms / 3600000))}:${two(Math.floor(ms / 60000) % 60)}:${two(Math.floor(ms / 1000) % 60)}.${String(ms % 1000).padStart(3, '0')}`;
 }

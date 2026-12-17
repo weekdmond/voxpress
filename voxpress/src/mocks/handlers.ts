@@ -120,7 +120,7 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
     let items: Video[] = all.filter((v) => v.duration_sec >= minDur && v.likes >= minLikes);
     if (since === '30d') {
       const cutoff = Date.now() - 30 * 86_400_000;
-      items = items.filter((v) => Date.parse(v.published_at) >= cutoff);
+      items = items.filter((v) => Date.parse(v.published_at ?? '') >= cutoff);
     }
     return delay(page(items, null, items.length));
   }
@@ -139,7 +139,7 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
       const days = Number(since.slice(0, -1));
       if (days > 0) {
         const cutoff = Date.now() - days * 86_400_000;
-        base = base.filter((a) => Date.parse(a.published_at) >= cutoff);
+        base = base.filter((a) => Date.parse(a.published_at ?? '') >= cutoff);
       }
     }
     const topicItems = tag ? base.filter((a) => a.tags.includes(tag)) : base;
@@ -172,10 +172,10 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
       const days = Number(since.slice(0, -1));
       if (days > 0) {
         const cutoff = Date.now() - days * 86_400_000;
-        items = items.filter((a) => Date.parse(a.published_at) >= cutoff);
+        items = items.filter((a) => Date.parse(a.published_at ?? '') >= cutoff);
       }
     }
-    items.sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));
+    items.sort((a, b) => Date.parse(b.published_at ?? b.created_at) - Date.parse(a.published_at ?? a.created_at));
     const total = items.length;
     const limit = Number(params.get('limit') ?? items.length);
     return delay(page(items.slice(0, limit), null, total));

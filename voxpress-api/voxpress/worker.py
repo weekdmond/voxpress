@@ -15,7 +15,8 @@ from voxpress.creator_refresh import CreatorRefreshScheduler
 from voxpress.auth import active_tenants, prune_auth_history
 from voxpress.tenancy import attempt_media_scope, tenant_scope, require_tenant
 from voxpress.db import session_scope
-from voxpress.models import Creator, SettingEntry, Task, TaskArtifact
+from voxpress.local_sources import is_local, local_stage
+from voxpress.models import Creator, SettingEntry, TaskArtifact
 from voxpress.pipeline import runner
 from voxpress.task_store import (
     cancel_task as cancel_task_record,
@@ -24,6 +25,7 @@ from voxpress.task_store import (
     LeaseLost,
     mark_task_failed,
     record_usage,
+    require_lease,
     stage_result,
     update_task_progress,
 )
@@ -97,10 +99,12 @@ class LeaseHeartbeater:
                 return
 
 
-async def _cancel_if_creator_stopped(task_id: UUID, lease_owner: str) -> None:
+async def _check_claim(task_id: UUID, lease_owner: str, stage: str) -> None:
     async with session_scope() as s:
-        task = await s.get(Task, task_id)
-        if task is None or task.creator_id is None:
+        task = await require_lease(s, task_id, lease_owner, stage)
+        if is_local(task.video_id, task.source_url):
+            await local_stage(s, task.video_id, stage, enqueue=False)
+        if task.creator_id is None:
             return
         creator = await s.get(Creator, task.creator_id)
         if creator is None or creator.processing_stopped_at is None:
@@ -129,7 +133,7 @@ async def _process_download(task_id: UUID, lease_owner: str) -> None:
         detail=start_detail,
     )
     meta = await runner.download_stage(task_id)
-    await _cancel_if_creator_stopped(task_id, lease_owner)
+    await _check_claim(task_id, lease_owner, "download")
     detail = "元信息读取完成" if meta.platform == "youtube" else "下载完成 · 已抽取音频"
     if meta.audio_object_key:
         detail = f"{detail} · 已归档音频"
@@ -222,7 +226,7 @@ async def _process_correct(task_id: UUID, lease_owner: str) -> None:
         task_id,
         lease_owner=lease_owner,
         stage="correct",
-        provider="dashscope",
+        provider="stub" if settings.pipeline == "stub" else "dashscope",
         model=model,
         progress=62,
         detail=await runner.current_corrector_label(),
@@ -301,7 +305,7 @@ async def _process_save(task_id: UUID, lease_owner: str) -> None:
 async def _run_claimed_task(stage: str, task_id: UUID, lease_owner: str) -> None:
     try:
         async with LeaseHeartbeater(task_id, lease_owner) as hb:
-            await _cancel_if_creator_stopped(task_id, lease_owner)
+            await _check_claim(task_id, lease_owner, stage)
             if stage == "download":
                 with attempt_media_scope(settings.tenant_audio_dir, settings.tenant_video_dir):
                     await _process_download(task_id, lease_owner)

@@ -1,10 +1,25 @@
 import { Fragment } from 'react';
 import type { ArticleSource } from '@/types/api';
-import { formatCountZh, formatDuration } from '@/lib/format';
+import { apiUrl } from '@/lib/api';
+import { formatCountZh, formatDuration, formatDateTime } from '@/lib/format';
 import { Icon, type IconName } from '@/components/primitives';
 import s from './Reader.module.css';
 
 export function SourceCard({ source }: { source: ArticleSource }) {
+  if (source.local) {
+    const item = source.local;
+    return (
+      <div className={s.sourceCard}>
+        <span className={s.sourceInlineItem}><Icon name="doc" size={14} /> 本地素材</span>
+        <span className={s.localName}>{item.filename}</span>
+        <span className={s.sourceInlineItem}>导入于 {formatDateTime(item.imported_at)}</span>
+        <span className={s.sourceInlineItem} title={item.sha256}>版本 {item.sha256.slice(0, 8)}</span>
+        <a className={s.sourceInlineLink} href={apiUrl(`/api/imports/${item.video_id}/original`)} download>
+          <Icon name="download" size={13} /> 下载原件
+        </a>
+      </div>
+    );
+  }
   const platformLabel = source.platform === 'youtube' ? 'YouTube' : source.platform === 'douyin' ? '抖音' : source.platform;
   const creatorHandle = source.creator_snapshot.handle.startsWith('@')
     ? source.creator_snapshot.handle

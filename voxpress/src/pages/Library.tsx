@@ -11,7 +11,7 @@ import type { Creator, Page as ApiPage, Platform } from '@/types/api';
 type PlatformFilter = 'all' | Platform;
 
 function platformLabel(platform: Platform): string {
-  return platform === 'youtube' ? 'YouTube' : '抖音';
+  return platform === 'local' ? '本地' : platform === 'youtube' ? 'YouTube' : '抖音';
 }
 
 function PlatformBadge({ platform }: { platform: Platform }) {
@@ -83,6 +83,7 @@ export function LibraryPage() {
           <option value="all">全部平台</option>
           <option value="douyin">抖音</option>
           <option value="youtube">YouTube</option>
+          <option value="local">本地素材</option>
         </Select>
         <div style={{ width: 280 }}>
           <Input
@@ -92,7 +93,8 @@ export function LibraryPage() {
             onChange={(e) => setQ(e.target.value)}
           />
         </div>
-        <Button variant="primary" icon={<Icon name="download" size={12} />}>
+        <Button onClick={() => navigate('/imports')} icon={<Icon name="doc" size={13} />}>导入本地文件</Button>
+        <Button variant="primary" onClick={() => navigate('/')} icon={<Icon name="download" size={12} />}>
           导入博主
         </Button>
       </div>
@@ -122,9 +124,9 @@ export function LibraryPage() {
         {creators.map((c) => (
           <ArtRow
             key={c.id}
-            onClick={() => navigate(`/library/${c.id}`)}
+            onClick={() => navigate(c.platform === 'local' ? '/imports' : `/library/${c.id}`)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') navigate(`/library/${c.id}`);
+              if (e.key === 'Enter' || e.key === ' ') navigate(c.platform === 'local' ? '/imports' : `/library/${c.id}`);
             }}
           >
             <ArtRow.T flex={2}>

@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     SmallInteger,
     Text,
@@ -87,7 +88,7 @@ class Video(Base):
     comments: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     shares: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     collects: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cover_url: Mapped[str | None] = mapped_column(Text)
     media_object_key: Mapped[str | None] = mapped_column(Text)
     audio_object_key: Mapped[str | None] = mapped_column(Text)
@@ -133,7 +134,7 @@ class Article(Base):
     entities: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     background_notes: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     likes_snapshot: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -230,6 +231,7 @@ class Task(Base):
         ),
         Index("idx_tasks_status", "status", "started_at"),
         Index("idx_tasks_creator", "creator_id"),
+        Index("idx_tasks_video_started", "video_id", "started_at", "id"),
         Index("idx_tasks_stage_ready", "stage", "status", "run_after"),
         Index("idx_tasks_rerun_of", "rerun_of_task_id"),
     )
@@ -281,6 +283,45 @@ class Task(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     creator: Mapped[Creator | None] = relationship()
+
+
+class LocalSource(Base):
+    """Append-only input version. Reprocessing changes only the working transcript/article."""
+
+    __tablename__ = "local_sources"
+    __table_args__ = (
+        CheckConstraint("kind IN ('txt','srt','vtt')", name="ck_local_sources_kind"),
+        CheckConstraint("initial_stage IN ('correct','organize')", name="ck_local_sources_stage"),
+    )
+
+    video_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("videos.id", ondelete="RESTRICT"), primary_key=True
+    )
+    sha256: Mapped[str] = mapped_column(Text, unique=True)
+    filename: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    original: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    parser_version: Mapped[int] = mapped_column(Integer)
+    segments: Mapped[list[dict]] = mapped_column(JSONB, deferred=True)
+    segment_count: Mapped[int] = mapped_column(Integer)
+    character_count: Mapped[int] = mapped_column(Integer)
+    initial_stage: Mapped[str] = mapped_column(Text)
+    authorized_by: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), default=current_user_id)
+    authorization: Mapped[str] = mapped_column(Text)
+    imported_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class LocalImportRequest(Base):
+    """Bind every submitted request key, including aliases of existing files."""
+
+    __tablename__ = "local_import_requests"
+
+    request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    video_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("local_sources.video_id", ondelete="CASCADE")
+    )
 
 
 class TaskArtifact(Base):

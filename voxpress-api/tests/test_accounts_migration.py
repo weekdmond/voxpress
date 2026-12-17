@@ -7,13 +7,16 @@ import json
 import os
 import sys
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text
 from voxpress import auth
 from voxpress.config import settings
-from voxpress.db import engine
-from voxpress.tenancy import tenant_scope
+from voxpress.db import engine, session_scope
+from voxpress.local_sources import submit_import
+from voxpress.text_import import parse_text
+from voxpress.tenancy import Tenant, tenant_scope
 from voxpress.runtime_settings import load_dashscope_runtime_settings
 
 pytestmark = [
@@ -24,7 +27,8 @@ pytestmark = [
 ]
 
 
-async def test_legacy_adoption_and_future_migrations(tmp_path):
+async def test_legacy_adoption_and_future_migrations(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "pipeline", "stub")
     assert "voxpress_auth_test_" in settings.db_url
     async with engine.connect() as conn:
         assert await conn.scalar(text("SELECT to_regclass('public.creators')")) is None
@@ -38,7 +42,7 @@ async def test_legacy_adoption_and_future_migrations(tmp_path):
     for key in ["REGION", "ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "ACCESS_KEY_SECRET"]:
         env[f"VOXPRESS_OSS_{key}"] = ""
 
-    async def command(*args, password=None):
+    async def command(*args, password=None, expected_error=None):
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -50,6 +54,9 @@ async def test_legacy_adoption_and_future_migrations(tmp_path):
             stderr=asyncio.subprocess.PIPE,
         )
         out, err = await process.communicate(password)
+        if expected_error:
+            assert process.returncode != 0 and expected_error in err.decode(), err.decode()
+            return
         assert process.returncode == 0, err.decode()
         return out.decode()
 
@@ -140,7 +147,7 @@ async def test_legacy_adoption_and_future_migrations(tmp_path):
             for current in [schema, newcomer.schema]:
                 assert (
                     await conn.scalar(text(f'SELECT version_num FROM "{current}".alembic_version'))
-                    == "b7d6e5f4a321"
+                    == "c8e7f6a5b432"
                 )
                 assert (
                     await conn.scalar(
@@ -155,6 +162,23 @@ async def test_legacy_adoption_and_future_migrations(tmp_path):
             assert (
                 await conn.scalar(text(f'SELECT count(*) FROM "{newcomer.schema}".creators')) == 0
             )
+        owner = Tenant(UUID(result["user"]["id"]), "owner")
+        version = parse_text("source.txt", b"identical")
+        request_id = uuid4()
+        for tenant in (owner, newcomer):
+            with tenant_scope(tenant):
+                async with session_scope() as session:
+                    source, task = await submit_import(session, version, request_id, "organize")
+                    assert task.video_id == source.video_id and task.stage == "organize"
+                    assert source.authorized_by == tenant.id
+        await command(
+            "alembic", "downgrade", "b7d6e5f4a321",
+            expected_error="Local imports or undated sources exist",
+        )
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('public.local_sources')")) is None
+            for current in (owner.schema, newcomer.schema):
+                assert await conn.scalar(text(f'SELECT original FROM "{current}".local_sources')) == b"identical"
     finally:
         async with engine.begin() as conn:
             if await conn.scalar(text("SELECT to_regclass('public.app_users')")):

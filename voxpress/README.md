@@ -1,6 +1,6 @@
 # SpeechFolio Frontend (`voxpress`)
 
-SpeechFolio Web 工作台支持账号登录、抖音和 YouTube 链接导入、任务实时监控、原稿对照和原稿包下载。本地 TXT、SRT、VTT 导入以及 Folios 章节编辑仍在[设计阶段](../docs/upgrades/2026-12-15-source-backed-folios.md)。
+SpeechFolio Web 工作台支持账号登录、抖音和 YouTube 链接导入、任务实时监控、原稿对照和原稿包下载。首页及博主列表可[导入本地 TXT、SRT、VTT](../docs/upgrades/2026-12-17-local-text-imports.md)，预检、入队与原件下载需要连接后端。Folios 章节编辑仍在[设计阶段](../docs/upgrades/2026-12-15-source-backed-folios.md)。
 
 ## 技术栈
 

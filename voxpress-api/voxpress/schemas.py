@@ -18,7 +18,7 @@ from voxpress.topic_taxonomy import DEFAULT_TOPIC_SYNONYMS, DEFAULT_TOPIC_TAXONO
 
 T = TypeVar("T")
 
-Platform = Literal["douyin", "youtube"]
+Platform = Literal["douyin", "youtube", "local"]
 
 
 class Page(BaseModel, Generic[T]):
@@ -119,7 +119,7 @@ class VideoOut(BaseModel):
     comments: int
     shares: int
     collects: int
-    published_at: datetime
+    published_at: datetime | None
     updated_at: datetime
     cover_url: str | None
     source_url: str
@@ -178,7 +178,7 @@ class ArticleOut(BaseModel):
     duration_sec: int = 0
     cost_cny: float = 0
     cost_pending: bool = False
-    published_at: datetime
+    published_at: datetime | None
     created_at: datetime
     updated_at: datetime
 
@@ -194,11 +194,33 @@ class ArticleFacetsOut(BaseModel):
 
 
 class TranscriptSegmentOut(BaseModel):
-    ts_sec: int
+    ts_sec: int | None = None
     text: str
+    number: int | None = None
+    cue: str | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    char_start: int | None = None
+    char_end: int | None = None
+
+
+class LocalSourceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    video_id: str
+    filename: str
+    kind: Literal["txt", "srt", "vtt"]
+    sha256: str
+    parser_version: int
+    segment_count: int
+    character_count: int
+    imported_at: datetime
+    initial_stage: Literal["correct", "organize"]
+    authorization: str
 
 
 class ArticleSource(BaseModel):
+    local: LocalSourceOut | None = None
     platform: Platform
     source_url: str
     media_url: str | None = None

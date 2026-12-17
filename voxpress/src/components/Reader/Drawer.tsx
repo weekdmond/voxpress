@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, Chip } from '@/components/primitives';
-import { formatDuration } from '@/lib/format';
+import { formatCueTime, formatDuration } from '@/lib/format';
 import type { TranscriptSegment } from '@/types/api';
 import s from './Reader.module.css';
 
@@ -16,6 +16,16 @@ interface DrawerProps {
   whisperLanguage?: string | null;
   correctorModel?: string | null;
   initialPromptUsed?: string | null;
+}
+
+function locationLabel(segment: TranscriptSegment) {
+  if (segment.start_ms != null && segment.end_ms != null) {
+    return `#${segment.cue ?? segment.number} · ${formatCueTime(segment.start_ms)} – ${formatCueTime(segment.end_ms)}`;
+  }
+  if (segment.char_start != null) {
+    return `第 ${segment.number} 段 · 第 ${segment.char_start + 1}–${segment.char_end} 字符`;
+  }
+  return segment.ts_sec == null ? '—' : formatDuration(segment.ts_sec);
 }
 
 function correctionChip(status: CorrectionStatus) {
@@ -44,12 +54,13 @@ export function Drawer({
   correctorModel,
   initialPromptUsed,
 }: DrawerProps) {
+  const preferOriginal = segments[0]?.number != null || correctionStatus === 'skipped';
   const [mode, setMode] = useState<'corrected' | 'raw'>(
-    correctedText?.trim() ? 'corrected' : 'raw',
+    !preferOriginal && correctedText?.trim() ? 'corrected' : 'raw',
   );
   useEffect(() => {
-    setMode(correctedText?.trim() ? 'corrected' : 'raw');
-  }, [correctedText]);
+    setMode(!preferOriginal && correctedText?.trim() ? 'corrected' : 'raw');
+  }, [correctedText, preferOriginal]);
   const correctedParagraphs = useMemo(
     () =>
       (correctedText || '')
@@ -109,8 +120,8 @@ export function Drawer({
       <div className={s.drawerBody}>
         {mode === 'raw' ? (
           segments.map((seg, i) => (
-            <div key={`${seg.ts_sec}-${i}`} className={s.seg}>
-              <span className={s.ts}>{formatDuration(seg.ts_sec)}</span>
+            <div key={`${seg.ts_sec}-${i}`} className={seg.number ? s.localSeg : s.seg}>
+              <span className={s.ts}>{locationLabel(seg)}</span>
               <span>{seg.text}</span>
             </div>
           ))

@@ -5,6 +5,7 @@ from collections.abc import Iterable, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from voxpress.local_sources import is_local
 from voxpress.models import Article, Creator, Task, Video
 
 
@@ -13,7 +14,8 @@ def latest_videos(videos: Iterable[Video], *, limit: int) -> list[Video]:
         return []
     unique: dict[str, Video] = {}
     for video in videos:
-        unique.setdefault(video.id, video)
+        if not is_local(video.id, video.source_url):
+            unique.setdefault(video.id, video)
     return sorted(
         unique.values(),
         key=lambda video: (video.published_at, video.id),

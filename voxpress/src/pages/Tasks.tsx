@@ -417,7 +417,10 @@ export function TasksPage() {
       ? [s.cbx, s.cbxOn].join(' ')
       : [s.cbx, s.cbxIndet].join(' ');
 
-  const [drawerId, setDrawerId] = useState<string | null>(null);
+  const [drawerId, setDrawerId] = useState<string | null>(() => {
+    const id = sp.get('task');
+    return id && /^[a-f0-9-]{36}$/i.test(id) ? id : null;
+  });
   const [expandedSystemJobId, setExpandedSystemJobId] = useState<string | null>(null);
 
   const [openDrop, setOpenDrop] = useState<string | null>(null);

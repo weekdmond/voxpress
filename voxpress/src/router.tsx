@@ -4,6 +4,7 @@ import { HomePage } from './pages/Home';
 import { LibraryPage } from './pages/Library';
 import { ArticlesPage } from './pages/Articles';
 import { ArticlePage } from './pages/Article';
+import { LocalImportsPage } from './pages/LocalImports';
 import { ImportPage } from './pages/Import';
 import { SettingsPage } from './pages/Settings';
 import { TasksPage } from './pages/Tasks';
@@ -14,6 +15,7 @@ export const router = createBrowserRouter([
     element: <AppShell />,
     children: [
       { index: true, element: <HomePage /> },
+      { path: 'imports', element: <LocalImportsPage /> },
       { path: 'library', element: <LibraryPage /> },
       { path: 'library/:creatorId', element: <ImportPage /> },
       { path: 'articles', element: <ArticlesPage /> },

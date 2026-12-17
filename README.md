@@ -6,13 +6,13 @@
 
 对外品牌为 **SpeechFolio**（`app.speechfolio.com`），代码包与内部工程沿用代号 `voxpress`。系统按账号隔离 PostgreSQL Schema，支持抖音与 YouTube 链接导入、阿里云百炼（DashScope）转写纠错与长文整理、中文隐语背景注和受控主题分类。可下载原稿包用于授权精修，回写需由[已登录的客户端](voxpress-api/README.md#source-pack)完成。
 
-**当前进度** · 文章库已具备批量加工能力，成书已有离线实验。[90 天规划](docs/PROJECT_PLAN.md)先验证[付费样章](PRODUCT_STRATEGY.md#pilot)，本地文件导入与 Folios 章节工作台仍处于[设计阶段](docs/upgrades/2026-12-15-source-backed-folios.md)。可查看[模拟样章与三份原始材料](docs/examples/quotation/README.md)，演练如何核对同一案例在不同课程中补充的条件。
+**当前进度** · 文章库已具备批量加工能力，成书已有离线实验。[90 天规划](docs/PROJECT_PLAN.md)先验证[付费样章](PRODUCT_STRATEGY.md#pilot)，[本地 TXT、SRT、VTT 导入](docs/upgrades/2026-12-17-local-text-imports.md)已在本地验证，Folios 章节工作台仍处于[设计阶段](docs/upgrades/2026-12-15-source-backed-folios.md)。可查看[模拟样章与三份原始材料](docs/examples/quotation/README.md)，演练如何核对同一案例在不同课程中补充的条件。
 
 ## Monorepo 目录结构
 
 ```text
 .
-├── voxpress/              React 18 + TypeScript + Vite 前端工作台（8 个核心页面）
+├── voxpress/              React 18 + TypeScript + Vite 前端工作台（含本地文件导入）
 ├── voxpress-api/          FastAPI + SQLAlchemy Async + PostgreSQL 16 + 5 阶段异步 Worker
 ├── voxpress-prompt-lab/   独立 Prompt 调优与 Eval 工作台（single_pass vs multi_pass 对照）
 ├── docs/                  统一文档中心（项目规划、市场调研、升级记录、历史归档）

@@ -12,13 +12,14 @@ from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, undefer
 
 from voxpress.config import settings
 from voxpress.db import get_session
 from voxpress.errors import NotFound
 from voxpress.markdown import md_to_html, strip_background_notes_md, word_count_cn
-from voxpress.models import Article, Creator, Task, Transcript, Video
+from voxpress.local_sources import LOCAL_STAGES, is_local, local_stage
+from voxpress.models import Article, Creator, LocalSource, Task, Transcript, Video
 from voxpress.schemas import (
     ArticleBatchIn,
     ArticleBatchOut,
@@ -34,6 +35,7 @@ from voxpress.schemas import (
     ArticleShareIn,
     ArticleShareItemOut,
     ArticleSource,
+    LocalSourceOut,
     Page,
     TranscriptSegmentOut,
 )
@@ -288,7 +290,7 @@ def _build_claude_bundle(
                 "",
                 f"- 文章 ID: `{article.id}`",
                 f"- 创作者: {creator.name} ({creator.handle})",
-                f"- 来源链接: {video.source_url}",
+                f"- 本地素材 · {video.title}" if creator.platform == "local" else f"- 来源链接: {video.source_url}",
                 f"- 发布时间: {_md_scalar(article.published_at)}",
                 f"- 视频时长: {_format_duration(video.duration_sec)}",
                 f"- 当前整理稿字数: {article.word_count or '—'}",
@@ -573,7 +575,13 @@ async def get_article(article_id: UUID, s: AsyncSession = Depends(get_session)) 
     if not creator or not video:
         raise NotFound("article references missing creator/video")
 
+    local = None
+    if is_local(video.id, video.source_url):
+        local = await s.get(LocalSource, video.id, options=[undefer(LocalSource.segments)])
+        if not local:
+            raise NotFound("本地原始素材缺失，请补传文件")
     source = ArticleSource(
+        local=LocalSourceOut.model_validate(local) if local else None,
         platform=creator.platform,
         source_url=video.source_url,
         media_url=f"/api/videos/{video.id}/media" if video.media_object_key else None,
@@ -606,7 +614,10 @@ async def get_article(article_id: UUID, s: AsyncSession = Depends(get_session)) 
     return ArticleDetailOut(
         **base,
         source=source,
-        segments=[TranscriptSegmentOut(ts_sec=seg.ts_sec, text=seg.text) for seg in art.segments],
+        segments=(
+            [TranscriptSegmentOut(**row) for row in local.segments]
+            if local else [TranscriptSegmentOut(ts_sec=seg.ts_sec, text=seg.text) for seg in art.segments]
+        ),
         raw_text=transcript.raw_text if transcript else None,
         corrected_text=transcript.corrected_text if transcript else None,
         correction_status=transcript.correction_status if transcript else None,
@@ -641,6 +652,7 @@ async def patch_article(
         art.content_html = md_to_html(final_md)
         art.word_count = word_count_cn(final_md)
     await s.commit()
+    await s.refresh(art)
     return ArticleOut.model_validate(art)
 
 
@@ -678,7 +690,7 @@ async def create_articles_batch_compat(
 
     for video_id in video_ids:
         video = video_map.get(video_id)
-        if not video:
+        if not video or is_local(video.id, video.source_url):
             continue
         task = Task(
             source_url=video.source_url,
@@ -830,6 +842,12 @@ async def _rebuild_start_kwargs(
     - 回退规则:organize/correct 需要已有 transcript.raw_text,transcribe 需要已缓存音视频
     整理质量依赖转写质量,所以 auto 仍然从 transcribe 起,而不是 organize。
     """
+    if is_local(video.id, video.source_url):
+        stage = await local_stage(s, video.id, requested, enqueue=True)
+        return {
+            "stage": stage, "resume_from_stage": stage, "progress": LOCAL_STAGES[stage],
+            "detail": f"本地文本 · 从{_REBUILD_STAGE_LABEL[stage]}重新生成",
+        }
     has_media = bool(video.audio_object_key or video.media_object_key)
     transcript = await s.get(Transcript, video.id)
     has_raw = bool(transcript and transcript.raw_text)

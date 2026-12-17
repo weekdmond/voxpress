@@ -39,7 +39,6 @@ async def accounts(monkeypatch, tmp_path):
         with tenant_scope(tenant):
             async with session_scope() as session:
                 c = Creator(
-                    id=1,
                     platform="douyin",
                     external_id="same-platform-id",
                     handle="same-handle",

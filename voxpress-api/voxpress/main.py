@@ -15,6 +15,7 @@ from voxpress.routers import (
     articles,
     creators,
     health,
+    imports,
     media,
     resolve,
     settings as settings_router,
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
     app.add_exception_handler(ApiError, api_error_handler)
     app.include_router(auth.router)
     app.include_router(health.router)
+    app.include_router(imports.router)
     app.include_router(creators.router)
     app.include_router(videos.router)
     app.include_router(articles.router)

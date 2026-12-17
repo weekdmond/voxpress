@@ -6,7 +6,9 @@
 
 PostgreSQL 的 `public` 只放账号、会话、登录限流和操作审计；`tenant_<账号 UUID 去掉连字符>` 保存每个账号的全部业务表。业务会话每个事务使用 `SET LOCAL search_path`，不回退到 `public`。同一博主、视频可以由不同账号分别导入。后台任务和定时刷新使用对应账号的配置，服务器并发上限由所有账号共用。
 
-本地文件位于原媒体根目录下的 `tenants/<UUID>/audio`、`video`、`shares`；新 OSS 对象带 `tenants/<UUID>/` 前缀。原账号已有 OSS 对象保持原键，由原账号数据库记录引用。新账号不会继承旧 API Key、OSS 凭证或平台 Cookie。
+本地音视频和分享包位于原媒体根目录下的 `tenants/<UUID>/audio`、`video`、`shares`；新 OSS 对象带 `tenants/<UUID>/` 前缀。原账号已有 OSS 对象保持原键，由原账号数据库记录引用。新账号不会继承旧 API Key、OSS 凭证或平台 Cookie。
+
+[本地导入](upgrades/2026-12-17-local-text-imports.md)的 TXT、SRT、VTT 原件、定位与授权记录保存在租户数据库中。数据库备份也包含客户原件。删除文章和清理媒体缓存均保留这些原件。首版尚无原件过期清理或自助撤回，接收客户文件前须确认保留期限与撤回流程。
 
 ## 首次迁移
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Page, PageHead } from '@/layouts/AppShell';
 import { useCrossPageSelection } from '@/hooks/useCrossPageSelection';
@@ -401,6 +401,7 @@ export function ImportPage() {
   ];
 
   const selCount = selection.selectedCount;
+  if (creator?.platform === 'local') return <Navigate to="/imports" replace />;
 
   return (
     <Page>
