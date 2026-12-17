@@ -1,15 +1,15 @@
 # voxpress-prompt-lab
 
-VoxPress（SpeechFolio）的 organize 阶段 **prompt 调优 + eval 工作台**。完全独立项目，不依赖、不修改 `voxpress-api/`。
+SpeechFolio 文章整理阶段的独立提示词评测工具。使用 `pl` 命令运行，不依赖 `voxpress-api/`。
 
 ## 这个项目要解决什么
 
-`voxpress-api` 当前的 organize 阶段是**单轮 prompt**，质量天花板看不见——每次"调优"都是在没有 eval 的情况下凭感觉评估。
+用同一批授权、脱敏的输入对比单轮和多轮整理，记录原话保留、重要条件、核对时间与调用费用。评测台独立运行，不连接生产数据库。指标见[质量验收](../docs/PROJECT_PLAN.md#quality)。
 
 本项目提供：
 
 1. **Eval set**：把代表性的 ASR transcript + 你认为"优 / 中 / 差"的参考输出整理成结构化 case
-2. **Pipeline 切换**：在 `single_pass`（复刻线上 baseline）和 `multi_pass`（outline → draft → polish）之间一键对照
+2. **Pipeline 切换**：对比 `single_pass` 和 `multi_pass`（outline → draft → polish）。[v0 示例](pl/prompts/v0_single/prompt.txt)要求保留 60%–80% 字数，仅作实验对照。要复现生产策略，请另建版本并核对模板、预处理、模型与参数
 3. **Prompt 版本化**：每套 prompt 是一个目录，可以并存 `v0`、`v1`、`v1.1`...
 4. **Side-by-side diff**：两个版本的输出对同一 case 并排展示，用浏览器打开就能看
 5. **Token / 成本核算**：每次 run 自动统计费用，避免悄悄烧钱
@@ -27,7 +27,7 @@ voxpress-prompt-lab/
 │   ├── diff.py            # 生成 side-by-side HTML
 │   ├── cli.py             # `pl run` / `pl diff`
 │   └── prompts/           # 各版本 prompt 文件
-│       ├── v0_single/     # 单轮 baseline（粘贴你 voxpress 现行 prompt）
+│       ├── v0_single/     # 单轮对照样例
 │       │   └── prompt.txt
 │       └── v1_multi/      # 多轮 outline → draft → polish
 │           ├── outline.txt
@@ -56,12 +56,12 @@ cd voxpress-prompt-lab
 uv sync
 
 # 2. 配 .env
-cp .env.example .env
-# 填入 DASHSCOPE_API_KEY=sk-...
+test -f .env || cp .env.example .env
+# 在 .env 配置独立的 DASHSCOPE_API_KEY，模型调用可能计费
 
 # 3. 准备 1 个 case（最快验证 pipeline 可跑）
-cp cases/_template.json cases/case_001.json
-# 编辑 case_001.json，把 transcript 字段填上一段真实的 ASR 文本
+test -f cases/case_001.json || cp cases/_template.json cases/case_001.json
+# 在 transcript 填写模拟文本，或已获准外送模型的脱敏材料
 
 # 4. 跑 baseline
 uv run pl run --version v0_single --cases cases/case_001.json
@@ -74,8 +74,8 @@ uv run pl list-runs
 
 # 7. 对比
 uv run pl diff \
-  --a runs/<v0_single 的 run 目录> \
-  --b runs/<v1_multi 的 run 目录> \
+  --a 'runs/<v0_single 的 run 目录>' \
+  --b 'runs/<v1_multi 的 run 目录>' \
   --out diff.html
 open diff.html
 ```
@@ -102,12 +102,12 @@ pl run --version v0_single --cases cases/
 
 **Day 1**：
 - 选 8–10 个 case（不同视频长度、不同主题、不同质量）
-- 把 ASR transcript 准备好（可以从 voxpress DB 里 copy 出来）
+- 准备独立的脱敏逐字稿文件，核对外送模型的授权和保留期限
 - 标"优 / 中 / 差" + 1–2 句"为什么"
 
 **Day 2**：
-- 把 voxpress 现行 organize prompt 粘到 `pl/prompts/v0_single/prompt.txt`
-- 跑 v0 baseline，人工评分作为对照基准
+- 记录输入、模板、模型和参数，保留现有模板以便复测
+- 跑 v0 对照组，人工核对必留观点及严重错误
 
 **Day 3–5**：
 - 跑 v1_multi，对比 v0 vs v1 在同一 case 上的输出

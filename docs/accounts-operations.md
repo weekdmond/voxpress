@@ -33,13 +33,20 @@ PostgreSQL 的 `public` 只放账号、会话、登录限流和操作审计；`t
 
 新建博主记录保存 `imported_by_user_id`、`import_request_id`、`import_method`；视频任务的 `requested_by_user_id`、`origin_request_id` 将发起请求关联到后续后台导入。旧数据只确认归入原管理员的工作区，不据此推断原导入者。
 
-2026-12-03 排查：原文档中的 App SSH 地址已过时。当前通过 DB 主机 `43.98.194.178` 跳转到 App 私网 `192.168.233.53`。已检查保留的 Nginx（包括压缩轮转）、系统日志以及 api.log / worker.log，没有找到 10 月 19 日对应的导入记录，无法确认来源 IP 或操作者。不能仅从账号名称、导入批次推断归属。
+2026-12-03 排查时，保留的 Nginx 日志（包括压缩轮转）、系统日志以及 api.log / worker.log 中没有 10 月 19 日对应的导入记录，无法确认来源 IP 或操作者。不能仅从账号名称、导入批次推断归属。当天使用的 App 地址已过时，访问前先看[主机核验记录](../RUNBOOK.md#app-verification)。
 
 ## 测试
 
-离线测试默认不连接测试数据库。隔离/迁移集成测试仅允许专用数据库名含 `voxpress_auth_test_`，会清理该数据库的测试对象；禁止指向生产或开发业务数据库。
+在 `voxpress-api/` 运行。普通测试用 `uv run pytest -q -rs -m 'not live'` 显式排除外部模型。未设置 `VOXPRESS_TEST_DATABASE` 时，隔离和迁移集成测试会跳过。
+
+集成测试会清理测试对象，只能使用名称含 `voxpress_auth_test_` 的一次性空库，禁止指向生产或开发业务数据库。以下示例假设本地 PostgreSQL 16 在默认端口，当前用户有建库和启用 `pg_trgm` 的权限。建库失败时不要复用已有库。
 
 ```bash
-createdb voxpress_auth_test_local
-VOXPRESS_TEST_DATABASE=1 VOXPRESS_DB_URL=postgresql+asyncpg://localhost/voxpress_auth_test_local .venv/bin/python -m pytest -q -m 'not live'
+test_db="voxpress_auth_test_$(date +%Y%m%d%H%M%S)_$$"
+createdb -h 127.0.0.1 -p 5432 -U "$(id -un)" "$test_db" && \
+  VOXPRESS_TEST_DATABASE=1 \
+  VOXPRESS_DB_URL="postgresql+asyncpg://$(id -un)@127.0.0.1:5432/$test_db" \
+  uv run pytest -q -rs -m 'not live'
 ```
+
+检查 `test_accounts_isolation.py` 与 `test_accounts_migration.py` 均执行且无跳过。记录测试结果后，按本地测试库管理流程清理本次创建的空库。

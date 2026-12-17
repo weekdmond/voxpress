@@ -1,28 +1,32 @@
-# Speechfolio / VoxPress 运维手册
+# SpeechFolio 运维手册
 
-## 2026-12-03 当前访问与账号
+<a id="app-verification"></a>
 
-App 当前私网地址为 **192.168.233.53**。通过 DB 主机 **43.98.194.178** 跳转，旧 App 公网 IP 和 `.64`、`.81` 私网地址不再作为当前连接依据。以下旧拓扑章节保留为历史记录；访问与账号以本节、[独立账号运维](docs/accounts-operations.md) 为准。
+## 发布前先核验 App 主机
 
-```sshconfig
-Host speechfolio-db
-  HostName 43.98.194.178
-  User work
-  IdentityFile ~/.ssh/tflyer-sg-inter-ssh-key-423.pem
-Host speechfolio-app
-  HostName 192.168.233.53
-  User work
-  IdentityFile ~/.ssh/tflyer-sg-inter-ssh-key-423.pem
-  ProxyJump speechfolio-db
-```
+**截至 2026-12-17，仓库尚无新 App 主机的独立核验记录。** 12 月 3 日的 SSH 目标已连接超时。数据库日志中新出现的来源地址只能作为排查线索，不能据此更新 SSH 配置或部署应用。
 
-使用 `ssh speechfolio-app` 访问 App，`ssh speechfolio-db` 访问数据库服务器。App Nginx 监听 8080，API 仅监听 127.0.0.1:8787；两项 systemd 服务及运行路径保持原样。完整数据库备份必须包含 `public` 和全部 `tenant_*` schema。
+1. 从可信云控制台核对实例 ID、网卡、私网地址、安全组和负载均衡后端。通过已验证的管理通道比对 SSH 主机密钥指纹。
+2. 记录核验时间、核验人、依据及结论。核验前不要复用旧地址、跳过主机密钥校验或直接覆盖 `known_hosts`。
+3. 核对自动部署定时器的实际状态。[部署脚本](scripts/voxpress-auto-deploy.sh)会跟踪远端 `main`，即使只推送文档也可能触发部署。准备发布时核对备份、提交号和回退版本。
 
-登录、账号隔离、首次改密、会话撤销、操作审计和迁移步骤见上述账号运维文档。历史陌生导入未找到足够日志证据，不能认定具体操作者。
+本地修复 `dee8a7e` 的[验证记录](docs/upgrades/2026-12-17-task-export-and-origin.md)仅覆盖测试环境。上线后另记实际版本和验证结果。
+
+## 2026-12-04 代理恢复与访问更新
+
+DB/代理主机仍为 `43.98.194.178`（私网 `192.168.233.52`）。已部署 MonoCloud 官方客户端 1.6.7，以独立账号和虚拟显示常驻，启用登录保留、启动自动连接和 systemd 自启动。应用继续使用 `http://192.168.233.52:7890`，mihomo 将代理流量转到官方客户端的 `127.0.0.1:10801`。TUN 和客户端系统代理关闭；临时远程登录界面已移除。验证及回退步骤见 [MonoCloud 部署记录](docs/upgrades/2026-12-04-monocloud-official-client.md)。
+
+12 月 4 日 App 原地址 `.53` 已连接超时，数据库连接观察到新的来源 `.59`，其 SSH 主机密钥与此前 `.53` 不同。此次代理修复仅连接已信任的 DB/代理主机。代理连通性和字幕获取验证通过，未运行完整 Worker 重试。
+
+## 2026-12-03 访问与账号快照（App 地址已过时）
+
+当时经 DB 主机跳转至 App 私网 `192.168.233.53`，App Nginx 监听 8080，API 只监听 `127.0.0.1:8787`。这些是当日观测记录。现行访问需完成[主机核验](#app-verification)。完整数据库备份必须包含 `public` 和全部 `tenant_*` schema。
+
+登录、账号隔离、首次改密、会话撤销、操作审计和迁移步骤见[独立账号运维](docs/accounts-operations.md)。历史陌生导入未找到足够日志证据，不能认定具体操作者。
 
 ## 旧部署记录（2026 年 4 月）
 
-生产环境的实况、配置与日常运维。配合 `DEPLOYMENT.md`(最初的部署方案)使用:前者是"打算怎么部",本手册是"实际部成了什么、日常怎么改"。
+以下为历史部署资料。主机地址、无登录的业务 API 示例、数据库覆盖和单工作区操作均已过时。执行维护前应先核对当前环境、账号与租户范围。
 
 ---
 

@@ -48,6 +48,9 @@ Things that need product or engineering decisions later.
 
 ## Records
 
+- [2026-12-17 Task CSV filters and trusted write origins (verified locally)](./upgrades/2026-12-17-task-export-and-origin.md)
+- [2026-12-15 Local imports and source-backed Folios chapters (Proposed)](./upgrades/2026-12-15-source-backed-folios.md)
+- [2026-12-04 MonoCloud official client trial](./upgrades/2026-12-04-monocloud-official-client.md)
 - [2026-12-03 Private accounts and isolated workspaces](./upgrades/2026-12-03-private-accounts.md)
 - [2026-05-06 YouTube No Official API Support](./upgrades/2026-05-06-youtube-no-official-api.md)
 - [2026-04-29 Mobile Adaptation](./upgrades/2026-04-29-mobile-adaptation.md)

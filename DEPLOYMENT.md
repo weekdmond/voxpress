@@ -1,22 +1,24 @@
-# VoxPress 部署方案
+# SpeechFolio 部署方案
+
+> **发布前先读[主机核验记录](RUNBOOK.md#app-verification)。** 第 0 节保留 2026-12-03 的部署快照，原 App 地址已过时。下文单机方案和费用为早期估算。账号迁移按[独立账号运维](docs/accounts-operations.md)执行。
 
 > 目标形态：单台 ECS 同时跑 **API + Worker + Postgres + Dashboard 静态站**，OSS 走同 region 内网，DashScope 走公网。
 > 目标吞吐：稳态 2000+ 条/天，贴合你 400 条/天的日常用量。
 > 预期月费：**硬件 ~¥230 + DashScope 按量（400 条/天约 ¥1400）**，详见第 13 节。
 >
-> 前端（dashboard）和后端是**两个仓库**：后端是本仓库 `voxpress-api`（FastAPI + Worker），前端是同级目录的 `voxpress/`（Vite + React + TypeScript）。部署方式是：**后端 git clone 到 ECS 跑起来，前端本地构建后把 `dist/` 上传到 ECS，Nginx 同域分发**（`/api/*` → FastAPI，其余 → 静态文件）。
+> 同一仓库包含 `voxpress-api/`（FastAPI + Worker）和 `voxpress/`（Vite + React + TypeScript）。Nginx 将 `/api/*` 转发给 FastAPI，其余路径提供前端静态文件。核对[自动部署脚本](scripts/voxpress-auto-deploy.sh)和定时器状态后再选择发布方式。
 
 ---
 
-## 0. 当前生产实际拓扑（速查）
+## 0. 生产拓扑快照（2026-12-03）
 
-> 本节是**线上现状速查**，与下面 §1–§9 描述的"目标方案"不完全一致。接手或排查时**先看本节**对齐事实，再查具体步骤。主机与账号最近一次校对：2026-12-03；公网负载均衡细节仍需控制台核对。
+> 12 月 4 日起 App 主机身份待核验，公网负载均衡细节也需控制台核对。勿直接使用历史地址。
 
 ### 0.1 主机清单
 
 | 角色 | hostname | 公网 EIP | 内网 IP | ssh-relay 入口 |
 |---|---|---|---|---|
-| App（API + Worker + Nginx + Dashboard 静态） | `speechfolio`（曾用 `voxpress-20260423`） | 未核实，使用 DB 跳转 | `192.168.233.53` | 见 RUNBOOK 顶部 SSH 配置 |
+| App（API + Worker + Nginx + Dashboard 静态） | `speechfolio`（曾用 `voxpress-20260423`） | 未核实 | 历史地址已过时 | [核验通过前暂停连接](RUNBOOK.md#app-verification) |
 | PG（PostgreSQL 16） | `postgres-20260424` | `43.98.194.178` | `192.168.233.52` | `ssh-relay 43.98.194.178` |
 | 公网入口 | 阿里云 SLB（实例 ID 待补） | — | — | 阿里云控制台 |
 
@@ -28,7 +30,7 @@
 
 ### 0.2 关键路径与服务
 
-**App 机（`192.168.233.53`，经 DB 主机跳转）**：
+**App 服务路径（核验后复查）**
 
 - 代码：`/home/work/app/voxpress-api`（**注意**：不是 §6.1 模板里的 `/home/voxpress/voxpress-api`，运行账号是 `work`）
 - 环境：`/home/work/app/voxpress-api/.env`（auto-generated，文件头有时间戳注释）

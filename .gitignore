@@ -4,6 +4,15 @@
 .env.local
 *.env.local
 !.env.example
+cookies.txt
+*.dump
+
+# Local workspace archives, backups & agent scratch (never commit)
+/_local_archive/
+/backups/
+/.baoyu-skills/
+/screenshots/
+/translate/
 
 # Python
 __pycache__/
@@ -32,7 +41,7 @@ coverage/
 .vscode/
 *.swp
 
-# Project-specific
+# Legacy local artifacts
 VoxPress.zip
 /tmp/
 smoke_pipeline.py
@@ -40,6 +49,3 @@ smoke_pipeline.py
 /voxpress-api/voxpress.db
 *.sqlite
 *.sqlite-journal
-
-# Alembic lockfiles (generated migrations are kept)
-# (nothing here; versions/ are tracked)
