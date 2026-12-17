@@ -12,7 +12,8 @@ from voxpress.config import settings
 from voxpress.tenancy import tenant_scope
 
 logger = logging.getLogger(__name__)
-PUBLIC = {("GET", "/api/health"), ("POST", "/api/auth/login"), ("GET", "/api/auth/session")}
+LOGIN = ("POST", "/api/auth/login")
+PUBLIC = {("GET", "/api/health"), LOGIN, ("GET", "/api/auth/session")}
 SAFE = {"GET", "HEAD", "OPTIONS"}
 PASSWORD_PATHS = {"/api/auth/session", "/api/auth/password", "/api/auth/logout", "/api/health"}
 
@@ -69,17 +70,22 @@ class AuthenticationMiddleware:
             await send(message)
 
         try:
-            if (request.method, request.url.path) not in PUBLIC and not identity:
+            route = (request.method, request.url.path)
+            if route not in PUBLIC and not identity:
                 return await failure(401, "authentication_required", "请先登录")(
                     scope, receive, secured_send
                 )
             if request.method not in SAFE:
-                origin = request.headers.get("origin")
-                if origin and origin not in settings.cors_origins_list:
+                origins = request.headers.getlist("origin")
+                if origins:
+                    origin_allowed = len(origins) == 1 and origins[0] in settings.cors_origins_list
+                else:
+                    origin_allowed = route == LOGIN
+                if not origin_allowed:
                     return await failure(403, "origin_rejected", "请求来源不受信任")(
                         scope, receive, secured_send
                     )
-                if request.url.path != "/api/auth/login":
+                if route != LOGIN:
                     supplied = request.headers.get("x-csrf-token", "")
                     if not identity or not secrets.compare_digest(supplied, identity.csrf_token):
                         return await failure(403, "csrf_rejected", "页面凭证已失效，请刷新后重试")(

@@ -26,7 +26,9 @@ uv run python -m voxpress.worker
 
 `bootstrap` 只运行一次：创建管理员并将原有业务表及本地文件归入该账号。首次登录必须修改密码。其他账号通过「我的账号」页面创建，从空白工作区开始；每人单独配置 DashScope、OSS、抖音和 YouTube Cookie。环境变量里的旧服务凭证只在初始管理员迁移时复制，不再对其他账号兜底。
 
-除了登录、会话检查和最小健康检查，所有 API、SSE、媒体及导出均要求登录。修改请求还要求会话对应的 `X-CSRF-Token`。API 客户端先调用 `/api/auth/login`，保存响应 Cookie 和 `csrf_token`；不要在脚本或文档中保存真实密码。
+除了登录、会话检查和最小健康检查，所有 API、SSE、媒体及导出均要求登录。API 客户端先调用 `POST /api/auth/login`，保存响应 Cookie 和 `csrf_token`。不要在脚本或文档中保存真实密码。
+
+除登录外，`POST`、`PATCH`、`PUT`、`DELETE` 请求必须携带会话 Cookie、匹配的 `X-CSRF-Token` 和一个列入 `VOXPRESS_CORS_ORIGINS` 的 `Origin`。脚本客户端需显式设置来源。登录可省略 `Origin`，提供时同样校验。来源校验失败返回 `403 origin_rejected`。
 
 环境变量见 `.env.example`，完整迁移、重置密码、回滚及审计说明见 `../docs/accounts-operations.md`。
 

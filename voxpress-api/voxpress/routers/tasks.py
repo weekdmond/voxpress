@@ -11,7 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sse_starlette.sse import EventSourceResponse
-from sqlalchemy import Text, case, cast, exists, func, literal, or_, select
+from sqlalchemy import Select, Text, case, cast, exists, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -293,6 +293,28 @@ def _task_sort_order(sort: str) -> list[Any]:
     return [expr.asc().nulls_last()] if not desc else [expr.desc().nulls_last(), Task.started_at.desc()]
 
 
+def _task_list_queries(
+    *,
+    status: str | None,
+    stage: str | None,
+    time_range: str | None,
+    q: str | None,
+    model: str | None,
+    sort: str,
+) -> tuple[Select[tuple[UUID]], Select[tuple[int]]]:
+    """Build the same ordered selection for paginated lists and full CSV exports."""
+    clauses = _task_filters(stage=stage, time_range=time_range, q=q, model=model)
+    clauses.extend(_task_status_candidate_clauses(status))
+    if _task_status_requires_effective_status(status):
+        filtered = _effective_task_status_select(clauses, status=status).subquery()
+        ids = select(Task.id).join(filtered, filtered.c.id == Task.id)
+        count = select(func.count()).select_from(filtered)
+    else:
+        ids = select(Task.id).where(*clauses)
+        count = select(func.count()).select_from(Task).where(*clauses)
+    return ids.order_by(*_task_sort_order(sort), Task.id), count
+
+
 async def _resolve_rerun_stage(s: AsyncSession, task: Task, mode: str) -> str | None:
     if task.status in {"queued", "running"}:
         return None
@@ -348,42 +370,17 @@ async def list_tasks(
     offset: int | None = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=200),
 ) -> Page[TaskOut]:
-    clauses = _task_filters(
+    ids, count = _task_list_queries(
+        status=status,
         stage=stage,
         time_range=time_range or since,
         q=q,
         model=model,
+        sort=sort,
     )
-    clauses.extend(_task_status_candidate_clauses(status))
-
     resolved_offset = offset if offset is not None else max(0, (page - 1) * limit)
-    if _task_status_requires_effective_status(status):
-        filtered_statuses = _effective_task_status_select(clauses, status=status).subquery()
-        total = int(await s.scalar(select(func.count()).select_from(filtered_statuses)) or 0)
-        task_ids = list(
-            (
-                await s.scalars(
-                    select(Task.id)
-                    .join(filtered_statuses, filtered_statuses.c.id == Task.id)
-                    .order_by(*_task_sort_order(sort))
-                    .offset(resolved_offset)
-                    .limit(limit)
-                )
-            ).all()
-        )
-    else:
-        total = int(await s.scalar(select(func.count()).select_from(Task).where(*clauses)) or 0)
-        task_ids = list(
-            (
-                await s.scalars(
-                    select(Task.id)
-                    .where(*clauses)
-                    .order_by(*_task_sort_order(sort))
-                    .offset(resolved_offset)
-                    .limit(limit)
-                )
-            ).all()
-        )
+    total = int(await s.scalar(count) or 0)
+    task_ids = list((await s.scalars(ids.offset(resolved_offset).limit(limit))).all())
     payloads = await build_task_payloads(task_ids)
     payload_map = {item["id"]: item for item in payloads}
     ordered = [payload_map[str(task_id)] for task_id in task_ids if str(task_id) in payload_map]
@@ -653,22 +650,15 @@ async def export_tasks(
     q: str | None = Query(None),
     sort: str = Query("started_at:desc"),
 ) -> Response:
-    clauses = _task_filters(
+    ids, _ = _task_list_queries(
         status=status,
         stage=stage,
         time_range=time_range or since,
         q=q,
         model=model,
+        sort=sort,
     )
-    task_ids = list(
-        (
-            await s.scalars(
-                select(Task.id)
-                .where(*clauses)
-                .order_by(*_task_sort_order(sort))
-            )
-        ).all()
-    )
+    task_ids = list((await s.scalars(ids)).all())
     payloads = await build_task_payloads(task_ids)
     buf = io.StringIO()
     writer = csv.writer(buf)

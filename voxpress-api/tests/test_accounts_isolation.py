@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import httpx
@@ -17,7 +19,7 @@ from voxpress import auth
 from voxpress.config import settings
 from voxpress.db import engine, session_scope
 from voxpress.main import create_app
-from voxpress.models import Creator, Video, Article, Task, SettingEntry
+from voxpress.models import Creator, Video, Article, Task, TaskStageRun, SettingEntry
 from voxpress.tenancy import tenant_scope, current_tenant, event_channel
 from voxpress.media_store import audio_object_key, TenantMediaStore
 from voxpress.runtime_settings import (
@@ -120,6 +122,7 @@ async def accounts(monkeypatch, tmp_path):
         )
         assert response.status_code == 200, response.text
         client.headers["x-csrf-token"] = response.json()["csrf_token"]
+        client.headers["origin"] = "https://testserver"
         return client
 
     a = await login("alice", "Alice-Password-123!")
@@ -153,6 +156,7 @@ async def test_anonymous_cannot_read_write_stream_or_export(accounts):
             "/api/creators",
             "/api/articles",
             "/api/settings",
+            "/api/tasks/export",
             "/api/tasks/stream",
             "/openapi.json",
             "/api/articles/share/s/aaaaaaaaaaaa",
@@ -196,6 +200,65 @@ async def test_cross_account_objects_and_settings_are_isolated(accounts):
             assert build_dashscope_runtime_settings(None).api_key == ""
 
 
+async def test_task_export_matches_paginated_list_and_rerun_status(accounts):
+    a = accounts["a"]
+    original = accounts["ids"]["alice"][1]
+    rerun, failed, queued, running = (uuid4() for _ in range(4))
+    now = datetime.now(timezone.utc)
+    with tenant_scope(accounts["alice"]):
+        async with session_scope() as session:
+            root = await session.get(Task, original)
+            root.status = "failed"
+            root.started_at = now - timedelta(days=10)
+            for i, (task_id, status) in enumerate(
+                [(rerun, "done"), (failed, "failed"), (queued, "queued"), (running, "running")]
+            ):
+                session.add(
+                    Task(
+                        id=task_id,
+                        source_url=root.source_url,
+                        title_guess="重跑,成功" if task_id == rerun else "其他任务",
+                        stage="save" if task_id == rerun else "download",
+                        status=status,
+                        rerun_of_task_id=original if task_id == rerun else None,
+                        trigger_kind="rerun" if task_id == rerun else "manual",
+                        started_at=now - timedelta(minutes=5 - i),
+                    )
+                )
+            await session.flush()
+            session.add(TaskStageRun(task_id=original, stage="organize", model="test-model"))
+
+    for filters, expected in [
+        ({}, [running, queued, failed, rerun, original]),
+        (
+            {"status": "all", "sort": "total_tokens:asc"},
+            sorted([original, rerun, failed, queued, running]),
+        ),
+        ({"status": "done", "sort": "started_at:asc"}, [original, rerun]),
+        ({"status": "failed"}, [failed]),
+        ({"status": "active"}, [running, queued]),
+        ({"status": "queued"}, [queued]),
+        ({"status": "done", "stage": "save", "model": "test-model"}, [original]),
+        ({"status": "done", "since": "7d"}, [rerun]),
+        ({"q": "重跑"}, [rerun]),
+        ({"status": "failed", "stage": "save"}, []),
+    ]:
+        listed = []
+        for offset in range(0, max(len(expected), 1), 2):
+            page = await a.get("/api/tasks", params={**filters, "offset": offset, "limit": 2})
+            assert page.status_code == 200, page.text
+            assert page.json()["total"] == len(expected)
+            listed.extend((item["id"], item["status"]) for item in page.json()["items"])
+        assert [tid for tid, _ in listed] == list(map(str, expected)), filters
+        if original in expected:
+            assert (str(original), "done") in listed
+        response = await a.get("/api/tasks/export", params=filters)
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"].startswith("text/csv")
+        rows = csv.DictReader(io.StringIO(response.text))
+        assert [(row["任务 ID"], row["状态"]) for row in rows] == listed, filters
+
+
 async def test_concurrent_pool_reuse_and_commit_keep_workspace(accounts):
     async def check(tenant):
         with tenant_scope(tenant):
@@ -224,12 +287,14 @@ async def test_csrf_and_password_revocation(accounts):
         json={"current_password": "Alice-Password-123!", "new_password": "Alice-New-Password-456!"},
     )
     assert response.status_code == 403
+    assert response.json()["error"]["code"] == "csrf_rejected"
     response = await a.post(
         "/api/auth/password",
         headers={"origin": "https://evil.invalid"},
         json={"current_password": "Alice-Password-123!", "new_password": "Alice-New-Password-456!"},
     )
     assert response.status_code == 403
+    assert response.json()["error"]["code"] == "origin_rejected"
     response = await a.post(
         "/api/auth/password",
         json={"current_password": "Alice-Password-123!", "new_password": "Alice-New-Password-456!"},
