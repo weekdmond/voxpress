@@ -21,6 +21,8 @@ const ENTITY_LABELS: Record<string, string> = {
 };
 import { toast } from 'sonner';
 import { Page } from '@/layouts/AppShell';
+import { LoadNotice, LoadingNotice } from '@/components/LoadNotice';
+import { ArticleTags } from '@/components/Reader/ArticleTags';
 import { ClaudeShareDialog } from '@/components/ClaudeShare/ClaudeShareDialog';
 import { TaskDrawer } from '@/components/Task/TaskDrawer';
 import { Avatar, Button, Chip, ConfirmDialog, Icon } from '@/components/primitives';
@@ -33,7 +35,7 @@ import {
   ReaderToolbar,
   SourceCard,
 } from '@/components/Reader/Reader';
-import { api, apiUrl } from '@/lib/api';
+import { api, ApiError, apiUrl, retryRead } from '@/lib/api';
 import {
   buildArticleListApiParams,
   buildArticleListSearchParams,
@@ -55,10 +57,12 @@ export function ArticlePage() {
   const listState = parseArticleListState(location.search);
   const listParams = buildArticleListApiParams(listState).toString();
 
-  const { data, isLoading } = useQuery({
+  const articleQuery = useQuery({
     queryKey: ['article', id],
     queryFn: () => api.get<ArticleDetail>(`/api/articles/${id}`),
+    retry: retryRead,
   });
+  const { data, error } = articleQuery;
 
   const { data: listPage } = useQuery({
     queryKey: ['articles', listParams],
@@ -126,12 +130,34 @@ export function ArticlePage() {
     onError: (err: Error) => toast.error(err.message || '取消失败'),
   });
 
-  if (isLoading || !data) {
+  const backToArticles = `/articles${location.search}`;
+  if (error instanceof ApiError && error.status === 404) {
     return (
       <Page>
-        <div style={{ color: 'var(--vp-ink-3)', fontFamily: 'var(--vp-font-mono)', fontSize: 12 }}>
-          加载中…
-        </div>
+        <LoadNotice
+          title="找不到这篇文章"
+          detail="文章可能已删除，或链接有误。如果来自本地文件，可以在导入记录中查找原件。"
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 18 }}>
+            <Link to={backToArticles}>← 返回文章列表</Link>
+            <Link to="/imports">查看导入记录 →</Link>
+          </div>
+        </LoadNotice>
+      </Page>
+    );
+  }
+  const loadError = articleQuery.isError && (
+    <LoadNotice
+      title={data ? '文章刷新失败' : '文章加载失败'}
+      detail={data ? '当前显示上次加载的内容，文章可能已发生变化。' : undefined}
+      onRetry={() => void articleQuery.refetch()}
+    />
+  );
+  if (!data) {
+    return (
+      <Page>
+        <Link to={backToArticles}>← 返回文章列表</Link>
+        {loadError || <LoadingNotice />}
       </Page>
     );
   }
@@ -145,7 +171,6 @@ export function ArticlePage() {
     currentIndex >= 0 && currentIndex < navItems.length - 1
       ? navItems[currentIndex + 1]
       : nextPage?.items?.[0] ?? null;
-  const backToArticles = `/articles${location.search}`;
   const articleHref = (articleId: string, page: number) => {
     const search = buildArticleListSearchParams({ ...listState, page }).toString();
     return search ? `/articles/${articleId}?${search}` : `/articles/${articleId}`;
@@ -248,6 +273,7 @@ export function ArticlePage() {
         ) : null}
       </div>
 
+      {loadError}
       <Reader>
         <ReaderToolbar
           left={
@@ -315,9 +341,7 @@ export function ArticlePage() {
               >
                 导出 .md
               </Button>
-              <Button size="sm" icon={<Icon name="tag" size={12} />}>
-                标签
-              </Button>
+              <ArticleTags key={art.id} id={art.id} tags={art.tags} />
             </>
           }
         />
@@ -336,7 +360,7 @@ export function ArticlePage() {
                 </Chip>
               ))}
               {art.tags.map((t) => (
-                <Chip key={t} variant="accent">
+                <Chip key={t} variant="accent" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                   #{t}
                 </Chip>
               ))}

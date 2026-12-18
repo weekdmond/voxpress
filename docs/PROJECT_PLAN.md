@@ -114,6 +114,7 @@
 | P1 · 费用 | 保留重试用量，主动重跑分任务统计，缺价待核，直接读取字幕免 ASR | [定价测试](../voxpress-api/tests/test_task_metrics.py)及 Worker 回归核对阶段、任务、文章列表、汇总及 CSV |
 | 工程检查 · Ruff | 调整运行设置模块的导入位置 | 后端全库 Ruff 检查通过 |
 | P0 · 本地导入 | 原始文件版本、段落与毫秒定位、独立预检、重复提交保护和纯文本重跑 | [解析](../voxpress-api/tests/test_text_import.py)、[跨账号与计费回归](../voxpress-api/tests/test_local_imports.py)、旧库迁移及 Chromium 演练通过 |
+| P2 / P0-2 · 阅读器标签 | 可编辑、去重、取消或清空标签，保存失败保留输入，保存后更新列表和筛选 | [浏览器回归](upgrades/2026-12-18-ui-recovery.md)核对失败重试、筛选和刷新后的结果 |
 
 ### 待处理与待补证据
 
@@ -126,9 +127,8 @@
 | P1 / 订单对账 | 任务费用按用量和配置单价估算，供应商账单仍待核对 | 首次报价前按订单记录重试、主动重跑和免 ASR 导入，核对待核费用及人工成本 |
 | P1 / P1-3 | [模型调用](../voxpress-api/voxpress/pipeline/dashscope.py)的瞬态失败处理不一致 | 瞬态错误有总次数与时间上限，永久错误及时终止。纠错、通用请求和质量重写不会叠加失控 |
 | P1 / 原 Phase 1 | [来源刷新](../voxpress-api/voxpress/creator_sync.py)可能因单个平台凭证异常提前返回 | 按租户、平台和凭证暂停并提示恢复。连续两轮验证其他平台、租户和本地队列不受影响 |
-| P1 / P0-4 | [文章列表](../voxpress/src/pages/Articles.tsx)批量删除吞错 | 复用批量接口，区分已删除、缺失与整批失败。涉及书稿引用时先展示影响 |
+| P1 / P0-4 | [文章列表](../voxpress/src/pages/Articles.tsx)已按单篇结果提示并保留失败项，批量接口接入待处理 | 复用批量接口，区分已删除、缺失与整批失败。涉及书稿引用时先展示影响 |
 | P1 / P0-5 | [存储设置](../voxpress/src/pages/Settings.tsx)与[管线清理](../voxpress-api/voxpress/pipeline/runner.py)语义不同 | 接收客户文件前区分临时缓存、归档、导出和删除期限，验证到期处理和客户撤回流程 |
-| P2 / P0-2 | [阅读器标签](../voxpress/src/pages/Article.tsx)入口无响应 | 接通标签编辑或隐藏未开放按钮，保存后刷新列表和筛选 |
 | P2 / P1-4 | [Worker 容量](../voxpress-api/voxpress/worker.py)和[SSE 连接](../voxpress-api/voxpress/sse.py)共享资源 | 先记录高峰连接、队列等待及租户间延迟。出现瓶颈再调整并发或复用监听，验证事件不串租户 |
 
 **工程验收时**，后端在 `voxpress-api/` 执行 `uv run pytest -q -rs -m 'not live'`、`uv run ruff check .`，另按[账号运维说明](accounts-operations.md)准备一次性测试库，启用隔离与迁移集成测试。前端在 `voxpress/` 执行 `npm run typecheck`、`npm run build` 和上述用户流程回归。保存失败与跳过原因，禁止对业务库执行清库测试。

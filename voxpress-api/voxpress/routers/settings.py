@@ -16,8 +16,7 @@ from voxpress.models import Creator, SettingEntry, Video
 from voxpress.pipeline.douyin_video import probe_creator_access, probe_video_access
 from voxpress.pipeline.douyin_web import browser_cookies
 from voxpress.pipeline.youtube_ytdlp import (
-    YouTubeExtractError,
-    YouTubeTranscriptError,
+    looks_like_youtube_auth_error as _looks_like_youtube_auth_error,
     probe_video_metadata_for_cookie_test,
     probe_video_transcript_for_cookie_test,
 )
@@ -30,7 +29,6 @@ from voxpress.runtime_settings import (
 )
 from voxpress.schemas import (
     ArticleSettings,
-    CookieSettings,
     CorrectorSettings,
     DashScopeSettingsOut,
     DouyinCookieSettings,
@@ -42,6 +40,7 @@ from voxpress.schemas import (
     StorageSettings,
     TopicTaxonomySettings,
     WhisperSettings,
+    YouTubeCookieSettings,
     YouTubeProxySettings,
 )
 
@@ -79,7 +78,7 @@ _DEFAULTS: SettingsOut = SettingsOut(
     prompt=PromptSettings(),
     topic_taxonomy=TopicTaxonomySettings(),
     cookie=DouyinCookieSettings(),
-    youtube_cookie=CookieSettings(),
+    youtube_cookie=YouTubeCookieSettings(),
     youtube_proxy=YouTubeProxySettings(),
     dashscope=DashScopeSettingsOut(),
     oss=OssSettingsOut(),
@@ -116,7 +115,13 @@ async def patch_settings(
 ) -> SettingsOut:
     current = await _load(s)
     merged = current.model_dump(mode="json")  # datetimes -> ISO strings for JSONB
-    updates = payload.model_dump(exclude_none=True, mode="json")
+    updates = payload.model_dump(exclude_none=True, exclude_unset=True, mode="json")
+    # A settings snapshot contains only the public endpoint. Posting it back must
+    # never replace the working proxy configuration with a credential-free URL.
+    if "youtube_proxy" in updates:
+        url = updates["youtube_proxy"].get("url")
+        if url is None or (url.strip() and url.strip() == current.youtube_proxy.url):
+            del updates["youtube_proxy"]
     for key, value in updates.items():
         merged[key] = {**merged[key], **value}
     merged = _normalize_settings_dict(merged)
@@ -190,21 +195,29 @@ async def post_youtube_cookie(
     if not _looks_like_cookie_payload(text):
         raise InvalidCookieFile("请上传浏览器导出的 cookies.txt 文件")
 
-    existing = await s.get(SettingEntry, "youtube_cookie")
-    current = dict(existing.value) if existing else {}
     await _save(
         s,
         "youtube_cookie",
-        {
-            **current,
-            "text": text,
-            "source_name": filename,
-            "status": "missing",
-            "last_tested_at": None,
-        },
+        {"text": text, "source_name": filename, "upload_id": str(uuid4())},
     )
     await s.commit()
     return {"status": "ok", "source_name": filename}
+
+
+def _youtube_probe_failure(exc: Exception, *, metadata_read: bool) -> tuple[str, str]:
+    # Provider exceptions may include signed media URLs and proxy credentials.
+    message = str(exc).lower()
+    status = "partial" if metadata_read else "unverified"
+    subject = "元数据可读取，字幕" if metadata_read else "元数据"
+    if "429" in message or "too many requests" in message or "限流" in message:
+        return status, f"{subject}请求被限流（HTTP 429），请稍后重新测试"
+    if "403" in message:
+        return status, f"{subject}请求被拒绝（HTTP 403），请检查访问权限后重试"
+    if _looks_like_youtube_auth_error(message):
+        return "expired", "YouTube 要求重新登录，请更新 Cookie 后重试"
+    if "timeout" in message or "timed out" in message or "超时" in message:
+        return status, f"{subject}读取超时，请稍后重新测试"
+    return status, f"{subject}读取失败，请检查样本访问权限和网络后重试"
 
 
 @router.post("/youtube-cookie/test")
@@ -215,70 +228,40 @@ async def test_youtube_cookie(s: AsyncSession = Depends(get_session)) -> dict:
     if not cookie_text:
         raise CookieMissing("未导入 YouTube Cookie")
 
-    checked_at = datetime.now(tz=timezone.utc)
-    sample_video_url = await _pick_youtube_cookie_test_video(s) or _YOUTUBE_COOKIE_TEST_FALLBACK_VIDEO
+    sample = await _pick_youtube_cookie_test_video(s) or _YOUTUBE_COOKIE_TEST_FALLBACK_VIDEO
+    await s.rollback()
+    video = None
     try:
-        video = await probe_video_metadata_for_cookie_test(sample_video_url, cookie_text=cookie_text)
-    except YouTubeExtractError as e:
-        status = "expired" if _looks_like_youtube_auth_error(str(e)) else "ok"
-        await _save_cookie_test_result(s, current, key="youtube_cookie", status=status, checked_at=checked_at)
-        await s.commit()
-        if status == "expired":
-            raise CookieInvalid(str(e)) from e
-        return {
-            "status": "ok",
-            "detail": f"YouTube Cookie 已保存；样本元信息探测遇到非登录错误: {str(e)[:160]}",
-        }
-    except Exception as e:
-        status = "expired" if _looks_like_youtube_auth_error(str(e)) else "ok"
-        await _save_cookie_test_result(s, current, key="youtube_cookie", status=status, checked_at=checked_at)
-        await s.commit()
-        if status == "expired":
-            raise CookieInvalid(str(e)) from e
-        return {
-            "status": "ok",
-            "detail": f"YouTube Cookie 已保存；样本元信息探测遇到非登录错误: {str(e)[:160]}",
-        }
+        video = await probe_video_metadata_for_cookie_test(sample, cookie_text=cookie_text)
+        transcript = await probe_video_transcript_for_cookie_test(sample, cookie_text=cookie_text)
+    except Exception as exc:
+        status, detail = _youtube_probe_failure(exc, metadata_read=video is not None)
+    else:
+        status = "ok"
+        if transcript is None:
+            fallback = "转写任务将尝试使用音频" if config.youtube_audio_enabled else "当前未启用音频转写"
+            detail = f"YouTube 可读取元数据，样本未检测到可用字幕，{fallback}"
+        else:
+            detail = f"YouTube Cookie 可读取元数据和字幕 · 样本字幕 {len(transcript.segments)} 段"
 
-    try:
-        transcript = await probe_video_transcript_for_cookie_test(sample_video_url, cookie_text=cookie_text)
-    except YouTubeTranscriptError as e:
-        status = "expired" if _looks_like_youtube_auth_error(str(e)) else "ok"
-        await _save_cookie_test_result(s, current, key="youtube_cookie", status=status, checked_at=checked_at)
-        await s.commit()
-        if status == "expired":
-            raise CookieInvalid(str(e)) from e
-        return {
-            "status": "ok",
-            "detail": f"YouTube Cookie 可读取元数据；样本字幕读取失败: {str(e)[:140]}",
-            "video_sample": video.title,
-        }
-    except Exception as e:
-        status = "expired" if _looks_like_youtube_auth_error(str(e)) else "ok"
-        await _save_cookie_test_result(s, current, key="youtube_cookie", status=status, checked_at=checked_at)
-        await s.commit()
-        if status == "expired":
-            raise CookieInvalid(str(e)) from e
-        return {
-            "status": "ok",
-            "detail": f"YouTube Cookie 可读取元数据；样本字幕探测遇到非登录错误: {str(e)[:140]}",
-            "video_sample": video.title,
-        }
-
-    await _save_cookie_test_result(s, current, key="youtube_cookie", status="ok", checked_at=checked_at)
-    await s.commit()
-    if transcript is None:
-        fallback = "转写任务将尝试使用音频" if config.youtube_audio_enabled else "当前未启用音频转写"
-        return {
-            "status": "ok",
-            "detail": f"YouTube 可读取元数据，样本未检测到可用字幕，{fallback}",
-            "video_sample": video.title,
-        }
-    return {
-        "status": "ok",
-        "detail": f"YouTube Cookie 可读取元数据和字幕 · 样本字幕 {len(transcript.segments)} 段",
-        "video_sample": video.title,
+    row = await s.get(SettingEntry, "youtube_cookie", with_for_update=True, populate_existing=True)
+    if not row or row.value != current:
+        raise ApiError("Cookie 或测试结果已更新，请以最新状态为准。", code="cookie_changed", status_code=409)
+    row.value = {
+        **current,
+        # Older releases only accept missing, ok and expired.
+        "status": status if status in {"ok", "expired"} else "missing",
+        "probe_status": status,
+        "detail": detail,
+        "last_tested_at": datetime.now(tz=timezone.utc).isoformat(),
     }
+    await s.commit()
+    if status == "expired":
+        raise CookieInvalid(detail)
+    result = {"status": status, "detail": detail}
+    if video is not None:
+        result["video_sample"] = video.title
+    return result
 
 
 @router.post("/cookie/test")
@@ -423,6 +406,12 @@ def _normalize_settings_dict(data: dict) -> dict:
             **dict(normalized.get("youtube_cookie") or {}),
         }
     )
+    if youtube_cookie.get("probe_status"):
+        youtube_cookie["status"] = youtube_cookie["probe_status"]
+    elif youtube_cookie["status"] == "missing" and (
+        youtube_cookie.get("source_name") or youtube_cookie.get("text")
+    ):
+        youtube_cookie["status"] = "untested"
     normalized["youtube_cookie"] = youtube_cookie
 
     youtube_proxy = {
@@ -512,25 +501,6 @@ async def _pick_youtube_cookie_test_video(s: AsyncSession) -> str | None:
     return str(source_url)
 
 
-async def _save_cookie_test_result(
-    s: AsyncSession,
-    current: dict,
-    *,
-    key: str,
-    status: str,
-    checked_at: datetime,
-) -> None:
-    await _save(
-        s,
-        key,
-        {
-            **current,
-            "status": status,
-            "last_tested_at": checked_at.isoformat(),
-        },
-    )
-
-
 def _decode_cookie_file(raw: bytes) -> str:
     if not raw:
         return ""
@@ -552,24 +522,6 @@ def _looks_like_cookie_payload(text: str) -> bool:
         return True
     low = normalized.lower()
     return "=" in normalized and (";" in normalized or "sessionid" in low or "ttwid" in low)
-
-
-def _looks_like_youtube_auth_error(message: str) -> bool:
-    low = message.lower()
-    return any(
-        marker in low
-        for marker in (
-            "sign in",
-            "not a bot",
-            "cookies",
-            "cookie",
-            "login",
-            "authentication",
-            "private video",
-            "members-only",
-            "age-restricted",
-        )
-    )
 
 
 def _normalize_cookie_settings(value: dict) -> dict:

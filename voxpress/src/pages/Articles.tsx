@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Page, PageHead } from '@/layouts/AppShell';
+import { LoadNotice, LoadingNotice } from '@/components/LoadNotice';
 import { ClaudeShareDialog } from '@/components/ClaudeShare/ClaudeShareDialog';
 import { TaskDrawer } from '@/components/Task/TaskDrawer';
 import { useCrossPageSelection } from '@/hooks/useCrossPageSelection';
 import { Avatar, ConfirmDialog, Icon, Select } from '@/components/primitives';
-import { api, apiUrl } from '@/lib/api';
+import { api, apiUrl, retryRead } from '@/lib/api';
 import {
   ARTICLE_PAGE_SIZE_OPTIONS,
   ARTICLE_SORT_OPTIONS,
@@ -207,11 +208,13 @@ export function ArticlesPage() {
     return buildArticleFacetApiParams(listState).toString();
   }, [listState]);
 
-  const { data: listPage } = useQuery({
+  const listQuery = useQuery({
     queryKey: ['articles', listParams],
     queryFn: () => api.get<ApiPage<Article>>(`/api/articles?${listParams}`),
-    placeholderData: keepPreviousData,
+    retry: retryRead,
   });
+  // A cached empty page cannot confirm that the library is still empty after a failure.
+  const listPage = listQuery.isError && !listQuery.data?.items.length ? undefined : listQuery.data;
   const { data: facets } = useQuery({
     queryKey: ['articles', 'facets', facetParams],
     queryFn: () => api.get<ArticleFacets>(`/api/articles/facets?${facetParams}`),
@@ -257,22 +260,25 @@ export function ArticlesPage() {
 
   const deleteMut = useMutation({
     mutationFn: async (ids: string[]) => {
-      const results = await Promise.all(
-        ids.map((id) =>
-          api
-            .del(`/api/articles/${id}`)
-            .then(() => true)
-            .catch(() => false),
-        ),
-      );
-      return results.filter(Boolean).length;
+      const results = await Promise.allSettled(ids.map((id) => api.del(`/api/articles/${id}`)));
+      return ids.filter((_, i) => results[i].status === 'fulfilled');
     },
-    onSuccess: (n) => {
-      toast.success(`已删除 ${n} 篇`);
-      selection.clearSelection();
-      qc.invalidateQueries({ queryKey: ['articles'] });
+    onSuccess: (deleted, ids) => {
+      const failed = ids.length - deleted.length;
+      if (!deleted.length) {
+        toast.error(`删除失败，已保留 ${failed} 篇的勾选，请稍后重试`);
+        return;
+      }
+      selection.deselect(deleted);
+      if (failed) toast.warning(`已删除 ${deleted.length} 篇，另有 ${failed} 篇失败，已保留勾选可重试`);
+      else toast.success(`已删除 ${deleted.length} 篇`);
+      deleted.forEach((id) => qc.removeQueries({ queryKey: ['article', id] }));
+      for (const key of ['articles', 'creators', 'local-imports', 'tasks']) {
+        void qc.invalidateQueries({ queryKey: [key] });
+      }
     },
     onError: (e: Error) => toast.error(e.message || '删除失败'),
+    onSettled: () => setConfirmDeleteOpen(false),
   });
 
   const rerunOne = useMutation({
@@ -351,29 +357,29 @@ export function ArticlesPage() {
 
   const creatorOptions = useMemo(() => {
     const opts: { v: string; label: string; count?: number }[] = [
-      { v: 'all', label: '全部', count: listTotal },
+      { v: 'all', label: '全部', count: listPage?.total },
     ];
     creatorsPage?.items.forEach((c) => {
       opts.push({ v: String(c.id), label: c.name, count: c.article_count });
     });
     return opts;
-  }, [creatorsPage, listTotal]);
+  }, [creatorsPage, listPage?.total]);
 
   const tagOptions = useMemo(() => {
     const opts: { v: string; label: string; count?: number }[] = [
-      { v: 'all', label: '全部', count: listTotal },
+      { v: 'all', label: '全部', count: listPage?.total },
     ];
     facets?.tags.forEach((item) => opts.push({ v: item.value, label: `#${item.value}`, count: item.count }));
     return opts;
-  }, [facets, listTotal]);
+  }, [facets, listPage?.total]);
 
   const topicOptions = useMemo(() => {
     const opts: { v: string; label: string; count?: number }[] = [
-      { v: 'all', label: '全部', count: listTotal },
+      { v: 'all', label: '全部', count: listPage?.total },
     ];
     facets?.topics.forEach((item) => opts.push({ v: item.value, label: item.value, count: item.count }));
     return opts;
-  }, [facets, listTotal]);
+  }, [facets, listPage?.total]);
 
   const selCount = selection.selectedCount;
   const selectedIds = selection.selectedIds;
@@ -384,8 +390,8 @@ export function ArticlesPage() {
         title="文章列表"
         meta={
           <>
-            <span>{listTotal} 篇已整理</span>
-            <span>· 支持按创作者、主题、标签、时间筛选</span>
+            {listPage && <span>{listTotal} 篇已整理 ·</span>}
+            <span>支持按创作者、主题、标签、时间筛选</span>
           </>
         }
       />
@@ -482,7 +488,16 @@ export function ArticlesPage() {
         </div>
       ) : null}
 
-      <div className={s.listHead}>
+      {listQuery.isError && (
+        <LoadNotice
+          title={listPage ? '文章列表刷新失败' : '文章列表加载失败'}
+          detail={listPage ? '当前显示上次加载的文章，列表可能已发生变化。' : undefined}
+          onRetry={() => void listQuery.refetch()}
+        />
+      )}
+      {listQuery.isPending && <LoadingNotice />}
+
+      {listPage && <div className={s.listHead}>
         <h2>
           全部文章
           <span className={s.listHeadMeta} style={{ marginLeft: 6 }}>
@@ -492,9 +507,9 @@ export function ArticlesPage() {
         <span className={s.listHeadMeta}>
           按{currentSortLabel}倒序 · 第 {page} 页 / 共 {totalPages} 页
         </span>
-      </div>
+      </div>}
 
-      <div className={s.table}>
+      {listPage && <div className={s.table}>
         <div className={s.tableScroll}>
           <div className={s.tHead}>
             <span>
@@ -508,7 +523,15 @@ export function ArticlesPage() {
             <span />
           </div>
           {articles.length === 0 ? (
-            <div className={s.emptyBlock}>暂无文章 · 从首页提交第一条链接 →</div>
+            <div className={s.emptyBlock}>
+              {listTotal > 0 ? (
+                <Link to={pageHref(1)}>本页没有文章，返回第一页</Link>
+              ) : q || activeFilters.length > 0 ? (
+                <button onClick={clearAll}>没有符合条件的文章，重置筛选</button>
+              ) : (
+                <Link to="/">暂无文章 · 从首页提交第一条链接 →</Link>
+              )}
+            </div>
           ) : (
             articles.map((a, i) => {
               const c = creatorMap.get(a.creator_id);
@@ -534,6 +557,7 @@ export function ArticlesPage() {
                         selection.toggleOne(a);
                       }}
                       aria-label="选择"
+                      aria-pressed={isSel}
                     />
                   </span>
                   <div className={s.artCell}>
@@ -615,7 +639,7 @@ export function ArticlesPage() {
             })
           )}
         </div>
-      </div>
+      </div>}
 
       {totalPages > 1 ? (
         <div className={s.pager}>
@@ -741,12 +765,7 @@ export function ArticlesPage() {
         cancelLabel="取消"
         pending={deleteMut.isPending}
         onCancel={() => setConfirmDeleteOpen(false)}
-        onConfirm={() => {
-          deleteMut.mutate(selectedIds, {
-            onSuccess: () => setConfirmDeleteOpen(false),
-            onError: () => setConfirmDeleteOpen(false),
-          });
-        }}
+        onConfirm={() => deleteMut.mutate(selectedIds)}
       />
     </Page>
   );

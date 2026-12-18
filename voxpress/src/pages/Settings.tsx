@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Page, PageHead } from '@/layouts/AppShell';
 import { Box, Button, Chip, Divider, Field, Input, Row, Select, Textarea } from '@/components/primitives';
-import { api, ApiError } from '@/lib/api';
+import { LoadNotice, LoadingNotice } from '@/components/LoadNotice';
+import { api, ApiError, retryRead } from '@/lib/api';
 import type { Settings as SettingsT } from '@/types/api';
+
+type SettingsPatch = { [K in keyof SettingsT]?: Partial<SettingsT[K]> };
 
 function cookieLabel(cookie: SettingsT['cookie']) {
   switch (cookie.status) {
@@ -21,26 +24,81 @@ function cookieLabel(cookie: SettingsT['cookie']) {
   }
 }
 
+// A null draft follows server changes. A pending save can only acknowledge the
+// exact edit it submitted, never a newer edit or another form's draft.
+function useDraft(saved = '', trim = false) {
+  const [edit, setEdit] = useState<string | null>(null);
+  return {
+    value: edit ?? saved,
+    change: (value: string) => setEdit(value),
+    reset: () => setEdit(null),
+    acknowledge: (submitted: string) =>
+      setEdit((latest) => (trim ? latest?.trim() : latest) === submitted ? null : latest),
+  };
+}
+
+const youtubeLabels = {
+  missing: '未导入', untested: '已保存，待验证', unverified: '暂未验证',
+  partial: '仅元数据可用', ok: '已验证', expired: '需重新登录',
+};
+
+// Allowlist export fields. Never serialize arbitrary connection settings or URLs.
+function exportableSettings(s: SettingsT) {
+  return {
+    llm: { backend: s.llm.backend, model: s.llm.model, concurrency: s.llm.concurrency },
+    whisper: { model: s.whisper.model, language: s.whisper.language, enable_initial_prompt: s.whisper.enable_initial_prompt },
+    corrector: { enabled: s.corrector.enabled, model: s.corrector.model, template: s.corrector.template },
+    article: { generate_background_notes: s.article.generate_background_notes },
+    prompt: { version: s.prompt.version, template: s.prompt.template, background_notes_template: s.prompt.background_notes_template },
+    topic_taxonomy: s.topic_taxonomy,
+    cookie: { status: s.cookie.status, last_tested_at: s.cookie.last_tested_at },
+    youtube_cookie: { status: s.youtube_cookie.status, last_tested_at: s.youtube_cookie.last_tested_at },
+    youtube_proxy: { configured: !!s.youtube_proxy.url },
+    dashscope: { configured: s.dashscope.configured },
+    oss: { configured: s.oss.configured, region: s.oss.region },
+    storage: { audio_retain_days: s.storage.audio_retain_days, used_bytes: s.storage.used_bytes },
+  };
+}
+
 export function SettingsPage() {
   const qc = useQueryClient();
   const cookieInputRef = useRef<HTMLInputElement>(null);
   const youtubeCookieInputRef = useRef<HTMLInputElement>(null);
   const [cookieFile, setCookieFile] = useState<File | null>(null);
   const [youtubeCookieFile, setYoutubeCookieFile] = useState<File | null>(null);
-  const { data: settings } = useQuery({
+  const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: () => api.get<SettingsT>('/api/settings'),
+    retry: retryRead,
   });
+  const settings = settingsQuery.data;
   const { data: models } = useQuery({
     queryKey: ['models'],
     queryFn: () => api.get<{ llm: string[]; corrector: string[]; transcribe: string[] }>('/api/models'),
     staleTime: 5 * 60_000,
   });
 
+  const prompt = useDraft(settings?.prompt.template);
+  const corrector = useDraft(settings?.corrector.template);
+  const baseUrl = useDraft(settings?.dashscope.base_url, true);
+  const apiKey = useDraft('', true);
+  const proxy = useDraft(settings?.youtube_proxy.url, true);
+
   const patch = useMutation({
-    mutationFn: (p: Partial<SettingsT>) => api.patch<SettingsT>('/api/settings', p),
-    onSuccess: (s) => {
+    mutationFn: (p: SettingsPatch) => api.patch<SettingsT>('/api/settings', p),
+    scope: { id: 'personal-settings' },
+    onMutate: () => qc.getQueryCache().find({ queryKey: ['settings'] }),
+    onSuccess: (s, submitted, original) => {
+      // Ignore responses from a previous session after the query cache was cleared.
+      if (!original || original !== qc.getQueryCache().find({ queryKey: ['settings'] })) return;
       qc.setQueryData(['settings'], s);
+      if (submitted.prompt?.template !== undefined) prompt.acknowledge(submitted.prompt.template);
+      if (submitted.corrector?.template !== undefined) corrector.acknowledge(submitted.corrector.template);
+      if (submitted.dashscope) {
+        if (submitted.dashscope.base_url !== undefined) baseUrl.acknowledge(submitted.dashscope.base_url);
+        if (submitted.dashscope.api_key) apiKey.acknowledge(submitted.dashscope.api_key);
+      }
+      if (submitted.youtube_proxy?.url !== undefined) proxy.acknowledge(submitted.youtube_proxy.url);
       toast.success('已保存');
     },
     onError: (err: Error) => toast.error(err.message || '保存失败'),
@@ -94,7 +152,7 @@ export function SettingsPage() {
     onSuccess: (r) =>
       r.status === 'ok'
         ? toast.success(r.detail ? `YouTube Cookie 测试通过 · ${r.detail}` : 'YouTube Cookie 测试通过')
-        : toast.error('YouTube Cookie 已过期'),
+        : toast.warning(r.detail || 'YouTube Cookie 暂时无法验证，请稍后重试'),
     onError: (err: Error) => toast.error(err.message || 'YouTube Cookie 测试失败'),
     onSettled: async () => {
       setYoutubeCookieFile(null);
@@ -103,26 +161,12 @@ export function SettingsPage() {
     },
   });
 
-  const [promptDraft, setPromptDraft] = useState('');
-  const [correctorDraft, setCorrectorDraft] = useState('');
-  const [dashscopeBaseUrlDraft, setDashscopeBaseUrlDraft] = useState('');
-  const [dashscopeApiKeyDraft, setDashscopeApiKeyDraft] = useState('');
-  const [youtubeProxyDraft, setYoutubeProxyDraft] = useState('');
-  useEffect(() => {
-    if (!settings) return;
-    setPromptDraft(settings.prompt.template);
-    setCorrectorDraft(settings.corrector.template);
-    setDashscopeBaseUrlDraft(settings.dashscope.base_url);
-    setDashscopeApiKeyDraft('');
-    setYoutubeProxyDraft(settings.youtube_proxy.url);
-  }, [settings]);
-
   const exportSettings = () => {
     if (!settings) return;
     const payload = {
       exported_at: new Date().toISOString(),
       source: 'speechfolio-settings',
-      settings,
+      settings: exportableSettings(settings),
       available_models: models ?? null,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -140,10 +184,18 @@ export function SettingsPage() {
     toast.success('配置已导出为 JSON');
   };
 
+  const loadError = settingsQuery.isError && (
+    <LoadNotice
+      title={settings ? '设置刷新失败' : '设置加载失败'}
+      detail={settings ? '当前显示上次加载的设置，未保存的输入已保留。' : undefined}
+      onRetry={() => void settingsQuery.refetch()}
+    />
+  );
   if (!settings) {
     return (
       <Page>
-        <div style={{ color: 'var(--vp-ink-3)' }}>加载中…</div>
+        <PageHead title="设置" />
+        {loadError || <LoadingNotice />}
       </Page>
     );
   }
@@ -152,22 +204,18 @@ export function SettingsPage() {
   const cookieHint = cookie.issue?.message ?? (cookie.status === 'unverified'
     ? '上次测试未记录失败原因，无法判断登录是否失效。请直接重新测试。'
     : null);
-  const youtubeCookieChip =
-    settings.youtube_cookie.status === 'ok' ? (
-      <Chip variant="ok">已连接</Chip>
-    ) : settings.youtube_cookie.status === 'expired' ? (
-      <Chip variant="warn">已过期</Chip>
-    ) : (
-      <Chip variant="warn">未导入</Chip>
-    );
+  const youtube = settings.youtube_cookie;
+  const youtubeCookieChip = (
+    <Chip variant={youtube.status === 'ok' ? 'ok' : 'warn'}>{youtubeLabels[youtube.status]}</Chip>
+  );
   const dashscopeChip = settings.dashscope.configured ? (
     <Chip variant="ok">已配置</Chip>
   ) : (
     <Chip variant="warn">未配置</Chip>
   );
   const dashscopeDirty =
-    dashscopeBaseUrlDraft !== settings.dashscope.base_url || dashscopeApiKeyDraft.trim().length > 0;
-  const youtubeProxyDirty = youtubeProxyDraft.trim() !== settings.youtube_proxy.url;
+    baseUrl.value !== settings.dashscope.base_url || apiKey.value.trim().length > 0;
+  const youtubeProxyDirty = proxy.value.trim() !== settings.youtube_proxy.url;
   const llmModelSuggestions = Array.from(new Set([settings.llm.model, ...(models?.llm ?? [])]));
   const whisperModelSuggestions = Array.from(new Set([settings.whisper.model, ...(models?.transcribe ?? [])]));
   const correctorModelSuggestions = Array.from(new Set([settings.corrector.model, ...(models?.corrector ?? [])]));
@@ -193,13 +241,14 @@ export function SettingsPage() {
           </>
         }
       />
+      {loadError}
 
       <Box>
         <Row between>
           <div>
             <strong style={{ fontSize: 14 }}>配置导出</strong>
             <div style={{ color: 'var(--vp-ink-3)', fontSize: 11.5 }}>
-              导出当前已保存的设置快照，格式为 JSON，便于分析和留档
+              导出已保存的参数和提示词，省略密钥、Cookie 内容和连接地址。
             </div>
           </div>
           <Button variant="primary" onClick={exportSettings}>
@@ -230,24 +279,24 @@ export function SettingsPage() {
         >
           <Input
             type="password"
-            value={dashscopeApiKeyDraft}
+            value={apiKey.value}
             placeholder={settings.dashscope.configured ? '已配置，留空表示保持不变' : 'sk-...'}
-            onChange={(e) => setDashscopeApiKeyDraft(e.target.value)}
+            onChange={(e) => apiKey.change(e.target.value)}
             mono
           />
         </Field>
         <Field label="Base URL" help="默认使用 DashScope OpenAI 兼容接口地址">
           <Input
-            value={dashscopeBaseUrlDraft}
-            onChange={(e) => setDashscopeBaseUrlDraft(e.target.value)}
+            value={baseUrl.value}
+            onChange={(e) => baseUrl.change(e.target.value)}
             placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
             mono
           />
           <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
             <Button
               onClick={() => {
-                setDashscopeBaseUrlDraft(settings.dashscope.base_url);
-                setDashscopeApiKeyDraft('');
+                baseUrl.reset();
+                apiKey.reset();
               }}
             >
               恢复当前
@@ -258,9 +307,9 @@ export function SettingsPage() {
               onClick={() =>
                 patch.mutate({
                   dashscope: {
-                    base_url: dashscopeBaseUrlDraft.trim(),
-                    ...(dashscopeApiKeyDraft.trim()
-                      ? { api_key: dashscopeApiKeyDraft.trim() }
+                    base_url: baseUrl.value.trim(),
+                    ...(apiKey.value.trim()
+                      ? { api_key: apiKey.value.trim() }
                       : {}),
                   },
                 })
@@ -296,7 +345,6 @@ export function SettingsPage() {
             onChange={(e) =>
               patch.mutate({
                 llm: {
-                  ...settings.llm,
                   model: e.target.value,
                 },
               })
@@ -316,7 +364,7 @@ export function SettingsPage() {
             max={20}
             value={settings.llm.concurrency}
             onChange={(e) =>
-              patch.mutate({ llm: { ...settings.llm, concurrency: Number(e.target.value) || 1 } })
+              patch.mutate({ llm: { concurrency: Number(e.target.value) || 1 } })
             }
             style={{
               width: 80,
@@ -350,7 +398,6 @@ export function SettingsPage() {
             onChange={(e) =>
               patch.mutate({
                 whisper: {
-                  ...settings.whisper,
                   model: e.target.value as SettingsT['whisper']['model'],
                 },
               })
@@ -369,7 +416,6 @@ export function SettingsPage() {
             onChange={(e) =>
               patch.mutate({
                 whisper: {
-                  ...settings.whisper,
                   language: e.target.value as SettingsT['whisper']['language'],
                 },
               })
@@ -387,7 +433,6 @@ export function SettingsPage() {
               onChange={(e) =>
                 patch.mutate({
                   whisper: {
-                    ...settings.whisper,
                     enable_initial_prompt: e.target.checked,
                   },
                 })
@@ -420,7 +465,6 @@ export function SettingsPage() {
               onChange={(e) =>
                 patch.mutate({
                   corrector: {
-                    ...settings.corrector,
                     enabled: e.target.checked,
                   },
                 })
@@ -435,7 +479,6 @@ export function SettingsPage() {
             onChange={(e) =>
               patch.mutate({
                 corrector: {
-                  ...settings.corrector,
                   model: e.target.value,
                 },
               })
@@ -449,17 +492,16 @@ export function SettingsPage() {
           </Select>
         </Field>
         <Field label="纠错 Prompt" help="专注同音字、成语、专有名词修正，不负责重写全文">
-          <Textarea value={correctorDraft} onChange={(e) => setCorrectorDraft(e.target.value)} rows={8} />
+          <Textarea value={corrector.value} onChange={(e) => corrector.change(e.target.value)} rows={8} />
           <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-            <Button onClick={() => setCorrectorDraft(settings.corrector.template)}>恢复当前</Button>
+            <Button onClick={() => corrector.reset()}>恢复当前</Button>
             <Button
-              variant={correctorDraft === settings.corrector.template ? 'default' : 'primary'}
-              disabled={correctorDraft === settings.corrector.template}
+              variant={corrector.value === settings.corrector.template ? 'default' : 'primary'}
+              disabled={corrector.value === settings.corrector.template}
               onClick={() =>
                 patch.mutate({
                   corrector: {
-                    ...settings.corrector,
-                    template: correctorDraft,
+                    template: corrector.value,
                   },
                 })
               }
@@ -479,21 +521,21 @@ export function SettingsPage() {
               版本 {settings.prompt.version} · 作用于 organize 阶段
             </div>
           </div>
-          <Chip>{promptDraft === settings.prompt.template ? '已同步' : '未保存'}</Chip>
+          <Chip>{prompt.value === settings.prompt.template ? '已同步' : '未保存'}</Chip>
         </Row>
         <Divider />
         <Textarea
-          value={promptDraft}
-          onChange={(e) => setPromptDraft(e.target.value)}
+          value={prompt.value}
+          onChange={(e) => prompt.change(e.target.value)}
           rows={6}
         />
         <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-          <Button onClick={() => setPromptDraft(settings.prompt.template)}>恢复默认</Button>
+          <Button onClick={() => prompt.reset()}>恢复当前</Button>
           <Button
-            variant={promptDraft === settings.prompt.template ? 'default' : 'primary'}
-            disabled={promptDraft === settings.prompt.template}
+            variant={prompt.value === settings.prompt.template ? 'default' : 'primary'}
+            disabled={prompt.value === settings.prompt.template}
             onClick={() =>
-              patch.mutate({ prompt: { ...settings.prompt, template: promptDraft } })
+              patch.mutate({ prompt: { template: prompt.value } })
             }
           >
             保存
@@ -523,7 +565,6 @@ export function SettingsPage() {
               onChange={(e) =>
                 patch.mutate({
                   article: {
-                    ...settings.article,
                     generate_background_notes: e.target.checked,
                   },
                 })
@@ -624,6 +665,7 @@ export function SettingsPage() {
           </div>
           {youtubeCookieChip}
         </Row>
+        {youtube.detail && <p role="status" style={{ fontSize: 13 }}>{youtube.detail}</p>}
         <Divider />
         <Field
           label="导入 YouTube cookies.txt"
@@ -664,7 +706,7 @@ export function SettingsPage() {
                   : '尚未选择 YouTube cookies.txt 文件'}
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <Button onClick={() => youtubeCookieInputRef.current?.click()}>
+              <Button disabled={testYoutubeCookie.isPending} onClick={() => youtubeCookieInputRef.current?.click()}>
                 选择 cookies.txt
               </Button>
               <Button
@@ -683,20 +725,22 @@ export function SettingsPage() {
         <Divider />
         <Field
           label="YouTube Proxy"
-          help="可填 http://host:port、socks5://host:port，或带账号密码的代理；留空则使用服务器默认出口"
+          help="支持 HTTP、HTTPS 和 SOCKS5。已保存的代理只显示主机和端口。更换时请填完整地址，清空并保存可移除代理。"
         >
           <Input
-            value={youtubeProxyDraft}
+            type={proxy.value === settings.youtube_proxy.url ? 'text' : 'password'}
+            autoComplete="off"
+            value={proxy.value}
             placeholder="socks5://127.0.0.1:1080"
-            onChange={(e) => setYoutubeProxyDraft(e.target.value)}
+            onChange={(e) => proxy.change(e.target.value)}
             mono
           />
           <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-            <Button onClick={() => setYoutubeProxyDraft(settings.youtube_proxy.url)}>恢复当前</Button>
+            <Button onClick={() => proxy.reset()}>恢复当前</Button>
             <Button
               variant={youtubeProxyDirty ? 'primary' : 'default'}
               disabled={!youtubeProxyDirty || patch.isPending}
-              onClick={() => patch.mutate({ youtube_proxy: { url: youtubeProxyDraft.trim() } })}
+              onClick={() => patch.mutate({ youtube_proxy: { url: proxy.value.trim() } })}
             >
               保存代理
             </Button>
@@ -725,7 +769,6 @@ export function SettingsPage() {
             onChange={(e) =>
               patch.mutate({
                 storage: {
-                  ...settings.storage,
                   audio_retain_days: Number(e.target.value) || 0,
                 },
               })

@@ -17,6 +17,8 @@ interface AuthState {
 const Context = createContext<AuthState | null>(null);
 const mock = import.meta.env.VITE_USE_MOCK === 'true';
 const mockUser: AccountUser = { id: 'mock', username: 'demo', display_name: '演示账号', is_admin: false, must_change_password: false };
+const sessionKey = 'speechfolio:session-change';
+type SessionEvent = 'logout' | 'changed';
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
@@ -25,10 +27,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState('');
   const generation = useRef(0);
   const userId = useRef<string | null>(mock ? mockUser.id : null);
+  const channel = useRef<BroadcastChannel | null>(null);
+  const changing = useRef(false);
+  const notifyTabs = (event: SessionEvent) => {
+    // Only send an invalidation signal. Each tab obtains its own authenticated session.
+    if (channel.current) channel.current.postMessage(event);
+    else {
+      try { localStorage.setItem(sessionKey, `${event}:${crypto.randomUUID()}`); }
+      catch { /* Storage may be disabled. Focus and visibility checks still run. */ }
+    }
+  };
   const clear = useCallback(async () => {
-    generation.current++; userId.current = null;
+    const version = ++generation.current;
+    userId.current = null;
     setCsrfToken(''); setUser(null);
-    await queryClient.cancelQueries(); queryClient.clear();
+    await queryClient.cancelQueries();
+    if (version === generation.current) queryClient.clear();
   }, [queryClient]);
   const accept = useCallback(async (session: Session) => {
     const version = ++generation.current;
@@ -38,7 +52,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setCsrfToken(session.csrf_token); setUser(session.user); setError('');
   }, [queryClient]);
   const reload = useCallback(async () => {
-    if (mock) return;
+    if (mock || changing.current) return;
     const version = generation.current;
     try {
       const session = await api.get<Session>('/api/auth/session');
@@ -52,28 +66,72 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally { setLoading(false); }
   }, [clear, accept]);
   useEffect(() => {
+    if (mock) return;
     void reload();
     const timer = window.setInterval(() => void reload(), 60_000);
     const expired = () => void clear();
+    const revalidate = () => {
+      if (document.visibilityState === 'visible') void reload();
+    };
+    const restored = (event: PageTransitionEvent) => {
+      if (event.persisted) revalidate();
+    };
+    const invalidate = async (event: unknown) => {
+      if (event !== 'logout' && event !== 'changed') return;
+      await clear();
+      if (event === 'changed') await reload();
+    };
+    const storage = (event: StorageEvent) => {
+      if (event.key === sessionKey) void invalidate(event.newValue?.split(':')[0]);
+    };
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel.current = new BroadcastChannel(sessionKey);
+      channel.current.onmessage = (event) => void invalidate(event.data);
+    } else {
+      window.addEventListener('storage', storage);
+    }
     window.addEventListener('speechfolio:unauthorized', expired);
-    return () => { clearInterval(timer); window.removeEventListener('speechfolio:unauthorized', expired); };
+    window.addEventListener('focus', revalidate);
+    window.addEventListener('pageshow', restored);
+    document.addEventListener('visibilitychange', revalidate);
+    return () => {
+      clearInterval(timer);
+      channel.current?.close();
+      channel.current = null;
+      window.removeEventListener('storage', storage);
+      window.removeEventListener('speechfolio:unauthorized', expired);
+      window.removeEventListener('focus', revalidate);
+      window.removeEventListener('pageshow', restored);
+      document.removeEventListener('visibilitychange', revalidate);
+    };
   }, [reload, clear]);
-  const login = async (username: string, password: string) => {
-    generation.current++;
-    await accept(await api.post<Session>('/api/auth/login', { username, password }));
+  const replaceSession = async (path: string, payload: Record<string, string>) => {
+    const version = ++generation.current;
+    changing.current = true;
+    try {
+      const session = await api.post<Session>(path, payload);
+      if (version !== generation.current) return;
+      await accept(session);
+      notifyTabs('changed');
+    } finally { changing.current = false; }
   };
+  const login = (username: string, password: string) =>
+    replaceSession('/api/auth/login', { username, password });
   const logout = async () => {
     generation.current++;
-    try { await api.post('/api/auth/logout'); await clear(); }
+    changing.current = true;
+    try { await api.post('/api/auth/logout'); }
     catch (err) {
-      if (err instanceof ApiError && err.status === 401) await clear();
-      else setError('退出登录失败，请重新尝试');
-    }
+      if (!(err instanceof ApiError && err.status === 401)) {
+        setError('退出登录失败，请重新尝试');
+        return;
+      }
+    } finally { changing.current = false; }
+    notifyTabs('logout');
+    await clear();
   };
-  const changePassword = async (current: string, next: string) => {
-    generation.current++;
-    await accept(await api.post<Session>('/api/auth/password', { current_password: current, new_password: next }));
-  };
+  const changePassword = (current: string, next: string) =>
+    replaceSession('/api/auth/password', { current_password: current, new_password: next });
   return <Context.Provider value={{ user, loading, error, login, logout, changePassword, reload }}>{children}</Context.Provider>;
 }
 

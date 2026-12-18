@@ -14,6 +14,11 @@ export class ApiError extends Error {
   }
 }
 
+// Retry a transient read once. A missing or inaccessible resource needs user action.
+export function retryRead(failureCount: number, error: Error) {
+  return failureCount < 1 && (!(error instanceof ApiError) || error.status >= 500);
+}
+
 function validationMessage(detail: unknown): string | null {
   if (typeof detail === 'string') return detail;
   if (!Array.isArray(detail)) return null;

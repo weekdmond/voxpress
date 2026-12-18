@@ -159,6 +159,20 @@ def _rate_limited(exc: Exception) -> bool:
     return bool(re.search(r"\b429\b|too many requests", str(exc), re.I))
 
 
+def looks_like_youtube_auth_error(message: str) -> bool:
+    text = message.lower()
+    if "proxy authentication" in text or "http 407" in text:
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "sign in", "not a bot", "需要登录验证", "cookies have expired",
+            "cookies are no longer valid", "cookie expired", "login required",
+            "please log in", "authentication required", "use --cookies for authentication",
+        )
+    )
+
+
 def _failure(operation: str, exc: Exception) -> str:
     # Never return provider messages, cookies, proxy URLs or signed media links.
     text = str(exc).lower()
@@ -170,7 +184,7 @@ def _failure(operation: str, exc: Exception) -> str:
         reason = "没有可用的媒体格式，请检查 yt-dlp 和 JavaScript 运行时"
     elif "private video" in text or "members-only" in text or "age-restricted" in text:
         reason = "当前账号无权访问此视频"
-    elif any(marker in text for marker in ("sign in", "login", "authentication", "cookies")):
+    elif looks_like_youtube_auth_error(text):
         reason = "需要登录验证，请检查 YouTube Cookie"
     elif "ffmpeg" in text or "ffprobe" in text:
         reason = "音频处理失败，请检查 FFmpeg 和 ffprobe"

@@ -205,6 +205,17 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
   }
 
   const articleMatch = match(path, /^\/api\/articles\/([\w-]+)$/);
+  if (method === 'PATCH' && articleMatch) {
+    const id = articleMatch[1];
+    const detail = articleDetails[id];
+    if (!detail) throw apiError('not_found', '文章不存在', 404);
+    const { tags } = body as Pick<Article, 'tags'>;
+    const updated = { tags, updated_at: new Date().toISOString() };
+    articleDetails[id] = { ...detail, ...updated };
+    const index = articles.findIndex((item) => item.id === id);
+    if (index >= 0) articles[index] = { ...articles[index], ...updated };
+    return delay(articleDetails[id]);
+  }
   if (method === 'GET' && articleMatch) {
     const id = articleMatch[1];
     const detail = articleDetails[id] as ArticleDetail | undefined;

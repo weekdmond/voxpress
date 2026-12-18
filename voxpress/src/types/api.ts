@@ -377,6 +377,12 @@ export interface Settings {
   prompt: {
     version: string;
     template: string;
+    background_notes_template?: string;
+  };
+  topic_taxonomy?: {
+    version: string;
+    taxonomy: { topic: string; subtopics: string[] }[];
+    synonyms: Record<string, string>;
   };
   cookie: {
     status: 'missing' | 'untested' | 'ok' | 'expired' | 'unverified';
@@ -392,7 +398,8 @@ export interface Settings {
     source_name: string | null;
   };
   youtube_cookie: {
-    status: 'missing' | 'ok' | 'expired';
+    status: 'missing' | 'untested' | 'unverified' | 'partial' | 'ok' | 'expired';
+    detail?: string | null;
     last_tested_at: ISO8601 | null;
     source_name: string | null;
   };

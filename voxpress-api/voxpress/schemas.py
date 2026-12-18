@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from voxpress.config import settings as app_settings
 from voxpress.douyin_access import DouyinIssue
@@ -531,8 +532,32 @@ class DouyinCookieSettings(CookieSettings):
     issue: DouyinIssue | None = None
 
 
+class YouTubeCookieSettings(CookieSettings):
+    status: Literal["missing", "untested", "unverified", "partial", "ok", "expired"] = "missing"
+    detail: str | None = None
+
+
+class YouTubeProxyPatch(BaseModel):
+    url: str | None = None
+
+
 class YouTubeProxySettings(BaseModel):
     url: str = ""
+
+    @field_validator("url")
+    @classmethod
+    def endpoint_only(cls, value: str) -> str:
+        if not value:
+            return ""
+        try:
+            parts = urlsplit(value)
+            if parts.scheme not in {"http", "https", "socks5", "socks5h"} or not parts.hostname:
+                return ""
+            host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+            port = f":{parts.port}" if parts.port is not None else ""
+            return f"{parts.scheme}://{host}{port}"
+        except ValueError:
+            return ""
 
 
 class DashScopeSettingsOut(BaseModel):
@@ -573,7 +598,7 @@ class SettingsOut(BaseModel):
     prompt: PromptSettings
     topic_taxonomy: TopicTaxonomySettings
     cookie: DouyinCookieSettings
-    youtube_cookie: CookieSettings
+    youtube_cookie: YouTubeCookieSettings
     youtube_proxy: YouTubeProxySettings
     dashscope: DashScopeSettingsOut
     oss: OssSettingsOut
@@ -587,8 +612,7 @@ class SettingsPatch(BaseModel):
     article: ArticleSettings | None = None
     prompt: PromptSettingsPatch | None = None
     topic_taxonomy: TopicTaxonomySettingsPatch | None = None
-    youtube_cookie: CookieSettings | None = None
-    youtube_proxy: YouTubeProxySettings | None = None
+    youtube_proxy: YouTubeProxyPatch | None = None
     dashscope: DashScopeSettingsPatch | None = None
     oss: OssSettingsPatch | None = None
     storage: StorageSettings | None = None

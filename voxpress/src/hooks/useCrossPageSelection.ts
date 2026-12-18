@@ -21,6 +21,19 @@ export function useCrossPageSelection<T extends SelectableItem>(
     setSelectedItemsMap(new Map());
   }, []);
 
+  const deselect = useCallback((ids: string[]) => {
+    setSelectedIdsSet((prev) => {
+      const next = new Set(prev);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+    setSelectedItemsMap((prev) => {
+      const next = new Map(prev);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     clearSelection();
   }, [clearSelection, scopeKey]);
@@ -121,6 +134,7 @@ export function useCrossPageSelection<T extends SelectableItem>(
       toggleOne,
       toggleAllOnPage,
       clearSelection,
+      deselect,
       upsertItem,
     }),
     [
@@ -133,6 +147,7 @@ export function useCrossPageSelection<T extends SelectableItem>(
       toggleOne,
       toggleAllOnPage,
       clearSelection,
+      deselect,
       upsertItem,
     ],
   );
