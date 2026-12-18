@@ -349,3 +349,5 @@ if __name__ == "__main__":
             from flows import suite
 
             suite(url, password, out)
+        if "Exception terminating connection" in (out / "server.log").read_text():
+            raise SystemExit("Database connection cleanup failed. Check server.log")

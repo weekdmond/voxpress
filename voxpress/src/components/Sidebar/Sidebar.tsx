@@ -7,7 +7,7 @@ import { formatDateTime } from '@/lib/format';
 import type { Creator, Health, Page } from '@/types/api';
 import type { IconName } from '@/components/primitives';
 import s from './Sidebar.module.css';
-import { useSseStatus } from '@/features/tasks/useSseStatus';
+import { useSseStatus } from '@/features/tasks/TaskStream';
 
 interface NavItem {
   to: string;

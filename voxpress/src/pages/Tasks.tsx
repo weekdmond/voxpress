@@ -10,7 +10,7 @@ import { TaskDrawer } from '@/components/Task/TaskDrawer';
 import { useCrossPageSelection } from '@/hooks/useCrossPageSelection';
 import { api } from '@/lib/api';
 import { formatCost, formatDateTime, formatDuration, formatRelative } from '@/lib/format';
-import { subscribeTasks } from '@/lib/sse';
+import { useTaskSubscription } from '@/features/tasks/TaskStream';
 import type {
   Page as ApiPage,
   SystemJobRun,
@@ -258,6 +258,7 @@ function Dropdown({ id, k, value, label, options, openId, setOpenId, onSelect }:
 export function TasksPage() {
   const [sp, setSp] = useSearchParams();
   const qc = useQueryClient();
+  const subscribeTasks = useTaskSubscription();
 
   const scope = sp.get('scope') === 'system' ? 'system' : 'content';
   const isSystem = scope === 'system';
@@ -407,7 +408,7 @@ export function TasksPage() {
         qc.invalidateQueries({ queryKey: ['tasks', 'summary'] });
       }
     });
-  }, [isSystem, qc, selection.upsertItem]);
+  }, [isSystem, qc, selection.upsertItem, subscribeTasks]);
 
   // ─── Selection ───────────────────────────────────
   const allCbxCls =

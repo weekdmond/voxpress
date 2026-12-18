@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-
 import csv
 import io
-import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sse_starlette.sse import EventSourceResponse
 from sqlalchemy import Select, Text, case, cast, exists, func, literal, or_, select
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from voxpress.auth import session_is_valid
-from voxpress.db import get_session, session_scope
+from voxpress.db import get_session
 from voxpress.errors import CreatorStopped, InvalidUrl, TaskNotFound
 from voxpress.local_sources import is_local, local_stage
 from voxpress.models import Article, Creator, Task, TaskArtifact, TaskStageRun, Transcript, Video
@@ -32,9 +33,10 @@ from voxpress.schemas import (
     TaskRerunOut,
     TaskSummaryOut,
 )
-from voxpress.sse import listen_task_events
+from voxpress.sse import TaskEvent, TaskNotifications, subscribe_task_events
 from voxpress.task_store import (
     ACTIVE_STATUSES,
+    active_task_snapshot,
     build_task_detail_payload,
     build_task_payload,
     build_task_payloads,
@@ -44,6 +46,7 @@ from voxpress.task_store import (
 from voxpress.url_resolve import normalize_douyin_input
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+STREAM_SESSION_CHECK_SECONDS = 20
 
 RERUN_STAGE_PROGRESS = {
     "download": 0,
@@ -717,52 +720,63 @@ async def export_tasks(
     )
 
 
+async def _task_notifications() -> AsyncIterator[TaskNotifications]:
+    # The request outlives the streaming response's cancellation scope, including
+    # disconnects while its generator is suspended at a yield.
+    async with subscribe_task_events() as notifications:
+        yield notifications
+
+
+@asynccontextmanager
+async def _stream_read() -> AsyncIterator[None]:
+    # AnyIO repeats cancellation at every await, including SQLAlchemy's cleanup.
+    # Bound the read with a single asyncio timeout and never shield a network send.
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    with anyio.CancelScope(shield=True):
+        async with asyncio.timeout(10):
+            yield
+    await anyio.lowlevel.checkpoint_if_cancelled()
+
+
 @router.get("/stream")
-async def stream_tasks(request: Request) -> EventSourceResponse:
+async def stream_tasks(
+    request: Request,
+    notifications: Annotated[TaskNotifications, Depends(_task_notifications, scope="request")],
+) -> EventSourceResponse:
+    token_hash = request.state.identity.token_hash
+
     async def event_gen():
-        async with session_scope() as s:
-            rows = (
-                await s.scalars(
-                    select(Task).where(Task.status.in_(ACTIVE_STATUSES)).order_by(Task.started_at.asc())
+        # Flush the stream even if there are no active tasks. Some browsers
+        # wait for body bytes before firing open, otherwise delayed until ping.
+        yield {"comment": "connected"}
+        async with _stream_read():
+            snapshot = await active_task_snapshot()
+            if not await session_is_valid(token_hash):
+                return
+        for payload in snapshot:
+            yield TaskEvent("update", payload["id"]).sse(payload)
+        del snapshot
+
+        while True:
+            # EventSourceResponse owns the disconnect receiver. No detached
+            # anext() task or second consumer of ASGI receive is needed.
+            ev = None
+            with anyio.move_on_after(STREAM_SESSION_CHECK_SECONDS) as wait:
+                ev = await notifications.get()
+            if ev is None and not wait.cancelled_caught:
+                return
+            async with _stream_read():
+                if not await session_is_valid(token_hash):
+                    return
+                if ev is None:
+                    continue
+                payload = (
+                    {"id": ev.task_id}
+                    if ev.kind == "remove"
+                    else await build_task_payload(ev.task_id)
                 )
-            ).all()
-            for task in rows:
-                payload = await build_task_payload(task.id)
-                if payload is None:
-                    continue
-                yield {
-                    "event": "task.update",
-                    "data": json.dumps(payload, default=str, ensure_ascii=False),
-                }
-        stream = listen_task_events()
-        pending = None
-        try:
-            while not await request.is_disconnected():
-                if not await session_is_valid(request.state.identity.token_hash):
-                    break
-                if pending is None:
-                    pending = asyncio.create_task(anext(stream))
-                done, _ = await asyncio.wait({pending}, timeout=20)
-                if not done:
-                    continue
-                try:
-                    ev = pending.result()
-                except StopAsyncIteration:
-                    break
-                pending = None
-                if not await session_is_valid(request.state.identity.token_hash):
-                    break
-                if ev.kind == "remove":
-                    yield {"event":"task.remove", "data":json.dumps({"id":ev.task_id})}
-                    continue
-                payload = await build_task_payload(ev.task_id)
-                if payload is not None:
-                    yield {"event":f"task.{ev.kind}", "data":json.dumps(payload,default=str,ensure_ascii=False)}
-        finally:
-            if pending is not None:
-                pending.cancel()
-                await asyncio.gather(pending,return_exceptions=True)
-            await stream.aclose()
+            if payload is not None:
+                yield ev.sse(payload)
 
     return EventSourceResponse(event_gen(), ping=20)
 

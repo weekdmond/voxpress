@@ -299,13 +299,11 @@ async def test_real_notifications_do_not_cross_workspaces(accounts, monkeypatch)
 
     ready = {accounts[name].id: asyncio.Event() for name in ["alice", "bob"]}
 
-    # Subscribe through the production generator. Readiness is observed in PostgreSQL,
+    # Subscribe through the production listener. Readiness is observed in PostgreSQL,
     # not inferred from a fixed delay or a mocked notification transport.
     async def receive(tenant, subscribed):
         with tenant_scope(tenant):
-            stream = sse.listen_task_events()
-            pending = asyncio.create_task(anext(stream))
-            try:
+            async with sse.subscribe_task_events() as notifications:
                 for _ in range(200):
                     async with engine.connect() as connection:
                         active = await connection.scalar(
@@ -320,11 +318,7 @@ async def test_real_notifications_do_not_cross_workspaces(accounts, monkeypatch)
                         break
                     await asyncio.sleep(0.01)
                 assert subscribed.is_set(), "Listener did not become ready"
-                return await pending
-            finally:
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
-                await stream.aclose()
+                return await notifications.get()
 
     futures = {
         name: asyncio.create_task(receive(accounts[name], ready[accounts[name].id]))

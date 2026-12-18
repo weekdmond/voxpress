@@ -5,17 +5,22 @@ import { Sidebar } from '@/components/Sidebar/Sidebar';
 import { TweaksPanel } from '@/components/TweaksPanel/TweaksPanel';
 import s from './AppShell.module.css';
 import { AuthGate } from '@/features/auth/Auth';
+import { TaskStreamProvider } from '@/features/tasks/TaskStream';
 
 export function AppShell() {
   return (
-    <AuthGate><div className={s.shell}>
-      <Sidebar />
-      <main className={s.main}>
-        <Outlet />
-      </main>
-      <TweaksPanel />
-      <Toaster position="bottom-right" />
-    </div></AuthGate>
+    <AuthGate>
+      <TaskStreamProvider>
+        <div className={s.shell}>
+          <Sidebar />
+          <main className={s.main}>
+            <Outlet />
+          </main>
+          <TweaksPanel />
+          <Toaster position="bottom-right" />
+        </div>
+      </TaskStreamProvider>
+    </AuthGate>
   );
 }
 

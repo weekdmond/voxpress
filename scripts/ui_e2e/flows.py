@@ -49,6 +49,18 @@ class Audit:
                 else route.abort()
             ),
         )
+        # Observe native streams without substituting the transport. Some engines
+        # only report the HTTP response to Playwright after the stream closes.
+        self.context.add_init_script("""(() => {
+            const streams = [];
+            window.taskStreamStates = () => streams.map(s => s.readyState);
+            window.EventSource = class extends EventSource {
+                constructor(...args) {
+                    super(...args);
+                    if (new URL(this.url).pathname === '/api/tasks/stream') streams.push(this);
+                }
+            };
+        })()""")
         self.g = self.context.new_page()
         self.g.set_default_timeout(4600)
         self.errors = []
@@ -102,6 +114,26 @@ class Audit:
         self.g.locator("input[type=password]").fill(pwd or self.password)
         self.btn("登录").click()
 
+    def stream_states(self, expected):
+        self.g.wait_for_function(
+            "states => JSON.stringify(taskStreamStates()) === JSON.stringify(states)",
+            arg=expected,
+        )
+
+    def stream_navigation(self):
+        with self.test("首页、文章和任务页连续切换 12 次仅建立一条任务流"):
+            self.stream_states([1])
+            for _ in range(4):
+                for path, heading in [
+                    ("/tasks", "内容任务"),
+                    ("/articles", "文章列表"),
+                    ("/", "提交新任务"),
+                ]:
+                    self.g.locator(f'nav a[href="{path}"]').click()
+                    expect(self.g.locator("main")).to_contain_text(heading)
+                    assert self.g.evaluate("taskStreamStates()") == [1]
+            self.see("SpeechFolio 服务 · 运行中")
+
     def file(self, data):
         self.g.locator("input[type=file]").set_input_files(
             [upload(k, v) for k, v in data.items()]
@@ -141,6 +173,7 @@ class Audit:
             self.login()
             self.see("暂无运行中任务")
             self.shot("home")
+        self.stream_navigation()
         with self.test("主导航、空状态和本地文件入口"):
             expect(
                 g.get_by_role("navigation", name="主导航").locator("a")
@@ -987,10 +1020,12 @@ class Audit:
                 second.goto(self.url + "/account")
                 second.get_by_role("button", name="退出登录").click()
                 self.see("登录你的工作区")
+                self.stream_states([2])
                 second.locator("[autocomplete=username]").fill("editor")
                 second.locator("input[type=password]").fill(self.password + "Y")
                 second.get_by_role("button", name="登录", exact=True).click()
                 self.see("未配置")
+                self.stream_states([2, 1])
                 expect(g.locator("body")).not_to_contain_text("subtitles.txt")
                 expect(g.locator("textarea").last).not_to_have_value("管理员未保存草稿")
                 expect(g.locator("textarea").last).not_to_have_value("第一版整理")
@@ -1067,6 +1102,7 @@ class Audit:
             self.login()
             self.see("提交新任务")
             self.shot("home")
+        self.stream_navigation()
         with self.test("跨浏览器上传、生成、核对原文与下载"):
             self.go("/imports")
             name = self.engine + ".txt"
@@ -1096,10 +1132,13 @@ class Audit:
             self.shot("mobile-home")
         with self.test("退出后刷新保留登录门槛"):
             self.go("/account")
+            self.stream_states([1])
             self.btn("退出登录").click()
             self.see("登录你的工作区")
+            self.stream_states([2])
             g.reload()
             self.see("登录你的工作区")
+            self.stream_states([])
 
 
 def suite(url, password, out):

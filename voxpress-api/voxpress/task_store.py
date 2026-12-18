@@ -297,6 +297,15 @@ async def _build_task_payloads_from_session(
     return payloads
 
 
+async def active_task_snapshot() -> list[dict[str, Any]]:
+    """Release the read transaction before sending any task payloads."""
+    async with session_scope() as s:
+        rows = await s.scalars(
+            select(Task).where(Task.status.in_(ACTIVE_STATUSES)).order_by(Task.started_at.asc())
+        )
+        return await _build_task_payloads_from_session(s, list(rows))
+
+
 async def build_task_payload(task_id: UUID | str) -> dict[str, Any] | None:
     async with session_scope() as s:
         task = await s.get(Task, task_id)

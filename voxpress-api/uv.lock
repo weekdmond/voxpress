@@ -1581,6 +1581,7 @@ version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
+    { name = "anyio" },
     { name = "asyncpg" },
     { name = "f2" },
     { name = "fastapi" },
@@ -1611,9 +1612,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "alembic", specifier = ">=1.13" },
+    { name = "anyio", specifier = ">=4" },
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "f2", specifier = ">=0.0.1.7" },
-    { name = "fastapi", specifier = ">=0.115" },
+    { name = "fastapi", specifier = ">=0.121" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27" },
     { name = "mistune", specifier = ">=3.2.0" },
     { name = "oss2", specifier = ">=2.19.1" },
