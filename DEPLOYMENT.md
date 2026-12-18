@@ -37,6 +37,7 @@
 - 日志：`/var/voxpress/logs/{api,worker}.log` + `journalctl -u voxpress-{api,worker}`
 - 媒体缓存：`/var/voxpress/{audio,video}`
 - systemd 单元：`voxpress-api.service`、`voxpress-worker.service`
+- 抖音浏览器首次发布前，从已审核的发布包运行 `sudo bash scripts/install-douyin-browser.sh` 准备 `voxpress-douyin.socket`。Playwright 升级后重新执行。详见[网页接入部署与回退](docs/upgrades/2026-12-18-douyin-browser.md)。
 - Nginx：listen `0.0.0.0:8080`（**不是** 80/443），配置 `/etc/nginx/sites-available/voxpress`
 
 **PG 机（`43.98.194.178`）**：

@@ -65,7 +65,7 @@ async def upsert_scraped_page(
         if new_video is not None and new_videos_out is not None:
             new_videos_out.append(new_video)
         scraped_ids.append(v.id)
-    if prune_missing and page.complete:
+    if prune_missing and scraped_ids and page.complete and not page.has_more:
         await _prune_stale_videos(s, creator.id, scraped_ids)
     creator.video_count = page.creator.video_count or len(page.videos)
     return creator
@@ -134,23 +134,14 @@ async def refresh_all_creators(*, max_videos: int) -> CreatorRefreshSummary:
             page = await fetch_creator_page(sec_uid, cookie_text=cookie_text, max_videos=max_videos)
         except ScrapeError as e:
             message = str(e)
-            if _looks_like_cookie_issue(message):
-                logger.warning("creator refresh aborted: %s", message)
-                remaining_failures = [
+            if e.issue and e.issue.reason in {"auth_required", "rate_limited"}:
+                logger.warning("Douyin refresh stopped: %s", message)
+                failures.extend(
                     _creator_result_item("douyin", pending, error=message)
                     for pending in douyin_rows[index:]
-                ] + [
-                    _creator_result_item("youtube", pending, error=message)
-                    for pending in youtube_rows
-                ]
-                return CreatorRefreshSummary(
-                    total=total,
-                    refreshed=refreshed,
-                    failed=(len(douyin_rows) + len(youtube_rows)) - refreshed,
-                    skipped=stopped_count,
-                    failures=failures + remaining_failures,
-                    skipped_details=skipped_details,
                 )
+                failed += len(douyin_rows) - index
+                break
             failed += 1
             failures.append(_creator_result_item("douyin", row, error=message))
             logger.warning(
@@ -165,6 +156,11 @@ async def refresh_all_creators(*, max_videos: int) -> CreatorRefreshSummary:
         auto_tasks += len(task_ids)
         for task_id in task_ids:
             await emit_task_create(task_id)
+        if not page.complete:
+            failed += 1
+            message = page.issue.message if page.issue else "抖音作品列表不完整"
+            failures.append(_creator_result_item("douyin", row, error=message))
+            continue
         refreshed += 1
 
     if youtube_rows:
@@ -220,11 +216,6 @@ async def _create_auto_tasks_for_new_videos(s: AsyncSession, new_videos: Sequenc
         new_videos,
         limit=settings.creator_auto_task_recent_count,
     )
-
-
-def _looks_like_cookie_issue(message: str) -> bool:
-    low = message.lower()
-    return "cookie" in low or "登录" in message or "过期" in message
 
 
 def _creator_result_item(

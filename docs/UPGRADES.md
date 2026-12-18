@@ -48,6 +48,8 @@ Things that need product or engineering decisions later.
 
 ## Records
 
+- [2026-12-18 抖音网页接入兼容性](./upgrades/2026-12-18-douyin-browser.md)
+- [2026-12-18 抖音 Cookie 验证与分步报错](./upgrades/2026-12-18-douyin-cookie-check.md)
 - [2026-12-17 Local text imports and source verification](./upgrades/2026-12-17-local-text-imports.md)
 - [2026-12-17 Media downloads, worker leases and per-attempt costs (verified locally)](./upgrades/2026-12-17-worker-leases-media-and-costs.md)
 - [2026-12-17 Task CSV filters and trusted write origins (verified locally)](./upgrades/2026-12-17-task-export-and-origin.md)

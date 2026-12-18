@@ -1,0 +1,31 @@
+[Unit]
+Description=SpeechFolio isolated Douyin reader
+
+[Service]
+DynamicUser=yes
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+ExecStart=/usr/bin/python3 -B /run/sfpy/douyin_web.py
+Environment=PYTHONPATH=/run/sfpy PYTHONUTF8=1 PLAYWRIGHT_BROWSERS_PATH=/run/sfbrowser HOME=/tmp
+BindReadOnlyPaths=/var/cache/voxpress-douyin/browsers:/run/sfbrowser
+BindReadOnlyPaths=/home/work/app/voxpress-api/voxpress/pipeline/douyin_web.py:/run/sfpy/douyin_web.py
+BindReadOnlyPaths=/home/work/app/voxpress-api/.venv/lib/python3.12/site-packages/playwright:/run/sfpy/playwright
+BindReadOnlyPaths=/home/work/app/voxpress-api/.venv/lib/python3.12/site-packages/greenlet:/run/sfpy/greenlet
+BindReadOnlyPaths=/home/work/app/voxpress-api/.venv/lib/python3.12/site-packages/pyee:/run/sfpy/pyee
+BindReadOnlyPaths=/home/work/app/voxpress-api/.venv/lib/python3.12/site-packages/typing_extensions.py:/run/sfpy/typing_extensions.py
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/var/backups -/var/voxpress -/var/lib/postgresql -/var/log
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitCORE=0
+MemoryMax=1500M
+TasksMax=300
+RuntimeMaxSec=500

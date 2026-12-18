@@ -1,12 +1,4 @@
-"""Douyin web-API scraper via f2.
-
-Pulls creator profile + posted videos. yt-dlp's Douyin extractor only handles
-single-video URLs (no user page), so we use f2 which implements the required
-`a_bogus` / `ms_token` signing against the public web API.
-
-Requires a real browser cookie — Douyin rejects unsigned-in requests (empty
-200 body). User pastes cookie at /settings.
-"""
+"""Read a Douyin creator profile and posts from the same tenant session."""
 
 from __future__ import annotations
 
@@ -14,6 +6,10 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Sequence
+
+from voxpress.config import settings
+from voxpress.pipeline.douyin_client import read_page
+from voxpress.douyin_access import DouyinIssue, ScrapeError
 
 logger = logging.getLogger(__name__)
 
@@ -54,10 +50,8 @@ class ScrapedUserPage:
     creator: ScrapedCreator
     videos: list[ScrapedVideo]
     complete: bool = True
-
-
-class ScrapeError(RuntimeError):
-    pass
+    issue: DouyinIssue | None = None
+    has_more: bool = False
 
 
 def _normalize_cookie(text: str) -> str:
@@ -71,11 +65,14 @@ def _normalize_cookie(text: str) -> str:
         return text
     pairs: list[str] = []
     for line in text.splitlines():
-        line = line.strip()
+        line = line.strip().removeprefix("#HttpOnly_")
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
         # Netscape columns: domain, include_subdomains, path, secure, expiry, name, value
+        domain = parts[0].lower().lstrip(".")
+        if domain != "douyin.com" and not domain.endswith(".douyin.com"):
+            continue
         if len(parts) >= 7 and parts[5]:
             pairs.append(f"{parts[5]}={parts[6]}")
     return "; ".join(pairs)
@@ -111,6 +108,20 @@ async def scrape_user_page(
             "抖音创作者主页需要登录 Cookie。请在 /settings 导入一份真实浏览器 Cookie。"
         )
 
+    if settings.douyin_client == "browser":
+        payload = await read_page("user", sec_uid, cookie, max_videos)
+        creator = _creator(payload.get("user"), sec_uid)
+        videos = _iter_awemes(payload)
+        has_more = bool(payload.get("has_more")) or (
+            max_videos is not None and len(videos) > max_videos
+        )
+        if max_videos is not None:
+            videos = _latest_videos_by_publish_time(videos, limit=max_videos)
+        issue = DouyinIssue.model_validate(payload["issue"]) if payload.get("issue") else None
+        return ScrapedUserPage(
+            creator=creator, videos=videos, complete=issue is None, issue=issue, has_more=has_more
+        )
+
     from f2.apps.douyin.handler import DouyinHandler
 
     handler = DouyinHandler(_f2_conf(cookie.strip()))
@@ -120,32 +131,15 @@ async def scrape_user_page(
         prof = await handler.fetch_user_profile(sec_uid)
         pdict = _to_dict(prof)
     except Exception as e:
-        raise ScrapeError(_format_f2_error("拉取创作者资料失败", e)) from e
-    if not pdict or not pdict.get("nickname"):
-        raise ScrapeError(
-            "创作者资料返回空 — 多半是 Cookie 无效 / 过期 / 未登录。"
-            "请到 /settings 重新粘一份从已登录浏览器导出的 Cookie。"
-        )
-
-    creator = ScrapedCreator(
-        sec_uid=sec_uid,
-        name=str(pdict.get("nickname") or "未命名创作者"),
-        handle=f"@{pdict.get('unique_id') or pdict.get('short_id') or sec_uid[:12]}",
-        bio=(pdict.get("signature") or "").strip() or None,
-        region=pdict.get("ip_location") or pdict.get("country") or None,
-        verified=bool(pdict.get("custom_verify") or pdict.get("enterprise_verify_reason")),
-        followers=_pick_followers(pdict),
-        total_likes=int(pdict.get("total_favorited") or 0),
-        video_count=int(pdict.get("aweme_count") or 0),
-        avatar_url=_pick_avatar(pdict),
-    )
+        raise ScrapeError(DouyinIssue.from_error("profile", e)) from e
+    creator = _creator(pdict, sec_uid)
 
     # Videos (paginated async generator). The raw aweme list already carries
     # title, duration, cover, timestamps, and engagement stats, so we can
     # shape metadata directly from the list endpoint without N extra detail
     # requests.
     videos: list[ScrapedVideo] = []
-    complete = True
+    issue = None
     fetch_limit = _candidate_video_limit(max_videos)
     try:
         page_index = 0
@@ -164,16 +158,36 @@ async def scrape_user_page(
             if max_videos is not None and page_index >= 1 and len(videos) >= max_videos:
                 break
     except Exception as e:
-        logger.warning("fetch_user_post_videos partial failure: %s", e)
-        complete = False
+        issue = DouyinIssue.from_error("posts", e)
+        if not videos:
+            raise ScrapeError(issue) from e
+        logger.warning("Incomplete Douyin list: %s", issue.message)
 
     if max_videos is not None:
         videos = _latest_videos_by_publish_time(videos, limit=max_videos)
 
-    return ScrapedUserPage(creator=creator, videos=videos, complete=complete)
+    return ScrapedUserPage(creator=creator, videos=videos, complete=issue is None, issue=issue)
 
 
 # ─── helpers ────────────────────────────────────────
+
+
+def _creator(pdict: dict | None, sec_uid: str) -> ScrapedCreator:
+    if not pdict or not pdict.get("nickname"):
+        raise ScrapeError(DouyinIssue(stage="profile", reason="incomplete"))
+
+    return ScrapedCreator(
+        sec_uid=sec_uid,
+        name=str(pdict.get("nickname") or "未命名创作者"),
+        handle=f"@{pdict.get('unique_id') or pdict.get('short_id') or sec_uid[:12]}",
+        bio=(pdict.get("signature") or "").strip() or None,
+        region=pdict.get("ip_location") or pdict.get("country") or None,
+        verified=bool(pdict.get("custom_verify") or pdict.get("enterprise_verify_reason")),
+        followers=_pick_followers(pdict),
+        total_likes=int(pdict.get("total_favorited") or 0),
+        video_count=int(pdict.get("aweme_count") or 0),
+        avatar_url=_pick_avatar(pdict),
+    )
 
 
 def _to_dict(obj: Any) -> dict[str, Any]:
@@ -197,7 +211,7 @@ def _to_dict(obj: Any) -> dict[str, Any]:
 def _iter_awemes(page: Any) -> list[ScrapedVideo]:
     """Shape row-oriented video metadata from f2's raw aweme list."""
     raw = getattr(page, "_to_raw", None)
-    data = raw() if callable(raw) else {}
+    data = raw() if callable(raw) else page
     if not isinstance(data, dict):
         return []
 
@@ -252,7 +266,9 @@ def _candidate_video_limit(max_videos: int | None) -> int | None:
     return max(max_videos, _POST_PAGE_SIZE)
 
 
-def _latest_videos_by_publish_time(videos: Sequence[ScrapedVideo], *, limit: int) -> list[ScrapedVideo]:
+def _latest_videos_by_publish_time(
+    videos: Sequence[ScrapedVideo], *, limit: int
+) -> list[ScrapedVideo]:
     by_id: dict[str, ScrapedVideo] = {}
     for video in videos:
         by_id.setdefault(video.id, video)
@@ -408,14 +424,3 @@ def _pick_cover(video: dict[str, Any]) -> str | None:
             if isinstance(urls, list) and urls:
                 return str(urls[0])
     return None
-
-
-def _format_f2_error(prefix: str, e: Exception) -> str:
-    cls = type(e).__name__
-    msg = str(e)[:200]
-    if "APIRetryExhausted" in cls:
-        return (
-            f"{prefix}:请求连续失败 — 多为 Cookie 无效/过期 或 代理/网络问题。"
-            f"请到 /settings 重粘一份最新 Cookie。原始:{msg}"
-        )
-    return f"{prefix}:{cls} {msg}"

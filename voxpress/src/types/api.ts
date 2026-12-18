@@ -379,7 +379,15 @@ export interface Settings {
     template: string;
   };
   cookie: {
-    status: 'missing' | 'ok' | 'expired';
+    status: 'missing' | 'untested' | 'ok' | 'expired' | 'unverified';
+    issue?: {
+      stage: 'login' | 'profile' | 'posts' | 'detail' | 'media';
+      reason: 'auth_required' | 'access_denied' | 'client_unrecognized' | 'rate_limited' | 'timeout' | 'network'
+        | 'browser_unavailable' | 'cookie_format' | 'verification_required' | 'login_unconfirmed'
+        | 'no_sample' | 'unavailable' | 'incomplete' | 'unknown';
+      http_status: number | null;
+      message: string;
+    } | null;
     last_tested_at: ISO8601 | null;
     source_name: string | null;
   };

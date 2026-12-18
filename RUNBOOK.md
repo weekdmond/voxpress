@@ -221,7 +221,9 @@ VOXPRESS_OSS_ACCESS_KEY_SECRET=...
 VOXPRESS_OSS_SIGN_EXPIRES_SEC=3600
 ```
 
-抖音 `cookie.txt` 不走 `.env`,通过 Dashboard 设置页或 `POST /api/settings/cookie` 上传,落 DB `settings` 表。
+抖音 `cookies.txt` 在设置页上传，接口为 `POST /api/cookie`，文件保存在当前租户的 `settings` 表。`POST /api/cookie/test` 验证当前配置。两个操作均需要登录和 CSRF 校验。
+
+出现 403 时，先看设置页提示的步骤。网页拒绝访问、超时或限流时保留文件，稍后复查。仅在明确要求重新登录时更新 Cookie。浏览器不可用时检查 `systemctl status voxpress-douyin.socket`，参见[网页接入部署与回退](docs/upgrades/2026-12-18-douyin-browser.md)。
 
 ---
 

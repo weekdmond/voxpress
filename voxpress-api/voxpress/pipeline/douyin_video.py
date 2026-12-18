@@ -10,10 +10,10 @@ from typing import Any
 import httpx
 
 from voxpress.config import settings
+from voxpress.douyin_access import DouyinIssue, ScrapeError
+from voxpress.pipeline.douyin_client import read_page
 from voxpress.pipeline.douyin_scraper import (
     _f2_conf,
-    _format_f2_error,
-    _normalize_cookie,
     _fallback_aweme_title,
     _parse_f2_create_time,
     _pick_aweme_title,
@@ -33,6 +33,19 @@ _DEFAULT_HEADERS = {
 _VIDEO_ID_RE = re.compile(r"/video/(\d+)")
 
 
+async def probe_creator_access(sec_uid: str, cookie_text: str) -> tuple[str, str]:
+    detail = await read_page("check", sec_uid, cookie_text)
+    user = detail.get("user") or {}
+    aweme = _aweme_from_detail(detail)
+    if user.get("sec_uid") != sec_uid or not user.get("nickname"):
+        raise ScrapeError(DouyinIssue(stage="profile", reason="incomplete"))
+    video_id = str(aweme.get("aweme_id") or "")
+    if not video_id.isdigit() or (aweme.get("author") or {}).get("sec_uid") != sec_uid:
+        raise ScrapeError(DouyinIssue(stage="detail", reason="incomplete"))
+    title = await _probe_detail_media(detail, video_id)
+    return user["nickname"], title
+
+
 async def probe_video_access(
     url: str,
     *,
@@ -40,17 +53,22 @@ async def probe_video_access(
 ) -> dict[str, Any]:
     video_id, canonical_url = await _resolve_video_identity(url)
     detail = await _fetch_video_detail(video_id, cookie_text)
+    title = await _probe_detail_media(detail, video_id)
+    return {"video_id": video_id, "title": title, "source_url": canonical_url}
+
+
+async def _probe_detail_media(detail: Any, video_id: str) -> str:
     aweme = _aweme_from_detail(detail)
     title = _pick_aweme_title(aweme, fallback=_fallback_aweme_title(aweme, video_id))
     media_urls = _candidate_media_urls(detail, aweme)
     if not media_urls:
-        raise RuntimeError("抖音返回了视频详情，但没有可用的播放地址。")
-    await _probe_media_url(media_urls, cookie_text)
-    return {
-        "video_id": video_id,
-        "title": title,
-        "source_url": canonical_url,
-    }
+        raise ScrapeError(DouyinIssue(stage="media", reason="incomplete"))
+    try:
+        async with asyncio.timeout(20):
+            await _probe_media_url(media_urls)
+    except Exception as exc:
+        raise ScrapeError(DouyinIssue.from_error("media", exc)) from None
+    return title
 
 
 class DouyinWebExtractor(Extractor):
@@ -71,7 +89,7 @@ class DouyinWebExtractor(Extractor):
         video_path = settings.tenant_video_dir / f"{video_id}.mp4"
         audio_path = settings.tenant_audio_dir / f"{video_id}.m4a"
 
-        await _download_video(media_urls, video_path, self.cookie_text)
+        await _download_video(media_urls, video_path)
         await _extract_audio(video_path, audio_path)
 
         return _build_result(
@@ -109,7 +127,13 @@ async def _resolve_video_identity(url: str) -> tuple[str, str]:
 
 async def _fetch_video_detail(video_id: str, cookie_text: str | None) -> Any:
     if not cookie_text or not cookie_text.strip():
-        raise RuntimeError("Cookie 无效或已过期,请在 /settings 重新上传 cookies.txt。")
+        raise RuntimeError("尚未导入抖音 Cookie，请先在设置页上传 cookies.txt。")
+
+    if settings.douyin_client == "browser":
+        detail = await read_page("video", video_id, cookie_text)
+        if str(_aweme_from_detail(detail).get("aweme_id")) != video_id:
+            raise ScrapeError(DouyinIssue(stage="detail", reason="incomplete"))
+        return detail
 
     from f2.apps.douyin.handler import DouyinHandler
 
@@ -117,21 +141,17 @@ async def _fetch_video_detail(video_id: str, cookie_text: str | None) -> Any:
     try:
         detail = await handler.fetch_one_video(video_id)
     except Exception as exc:
-        message = _format_f2_error("拉取视频详情失败", exc)
-        low = message.lower()
-        if "cookie" in low or "过期" in message or "未登录" in message:
-            raise RuntimeError("Cookie 无效或已过期,请在 /settings 重新上传 cookies.txt。") from exc
-        raise RuntimeError(message) from exc
+        raise ScrapeError(DouyinIssue.from_error("detail", exc)) from exc
 
     aweme = _aweme_from_detail(detail)
     if not aweme:
-        raise RuntimeError("抖音视频详情返回空，请稍后重试。")
+        raise ScrapeError(DouyinIssue(stage="detail", reason="incomplete"))
     return detail
 
 
 def _aweme_from_detail(detail: Any) -> dict[str, Any]:
     raw = getattr(detail, "_to_raw", None)
-    data = raw() if callable(raw) else {}
+    data = raw() if callable(raw) else detail
     if not isinstance(data, dict):
         return {}
     aweme = data.get("aweme_detail")
@@ -167,15 +187,28 @@ def _candidate_media_urls(detail: Any, aweme: dict[str, Any]) -> list[str]:
     return deduped
 
 
-async def _probe_media_url(urls: list[str], cookie_text: str | None) -> None:
+async def _check_media_host(request: httpx.Request) -> None:
+    # Check the initial destination and each redirect. Never forward the site's
+    # session cookies to a playback or download server.
+    url = request.url
+    allowed = ("douyin.com", "douyinvod.com", "douyincdn.com", "zjcdn.com", "bytecdn.cn")
+    if (
+        url.scheme != "https"
+        or url.userinfo
+        or url.port is not None
+        or not any(url.host == host or url.host.endswith("." + host) for host in allowed)
+    ):
+        raise ValueError("不受支持的抖音媒体地址")
+    request.headers.pop("cookie", None)
+
+
+async def _probe_media_url(urls: list[str]) -> None:
     headers = dict(_DEFAULT_HEADERS)
-    normalized = _normalize_cookie(cookie_text or "")
-    if normalized:
-        headers["Cookie"] = normalized
     headers["Range"] = "bytes=0-1023"
 
     async with httpx.AsyncClient(
         follow_redirects=True,
+        event_hooks={"request": [_check_media_host]},
         headers=headers,
         timeout=httpx.Timeout(20.0, connect=10.0),
         trust_env=False,
@@ -183,33 +216,29 @@ async def _probe_media_url(urls: list[str], cookie_text: str | None) -> None:
         last_error: Exception | None = None
         for url in urls:
             try:
-                resp = await client.get(url)
-                if resp.status_code not in (200, 206):
-                    raise RuntimeError(f"HTTP {resp.status_code}")
-                if not resp.content.startswith(b"\x00\x00\x00"):
-                    raise RuntimeError("响应不是有效的 mp4 头")
-                return
+                async with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    first = await anext(resp.aiter_bytes(chunk_size=1024), b"")
+                    if first[4:8] != b"ftyp":
+                        raise ScrapeError(DouyinIssue(stage="media", reason="incomplete"))
+                    return
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
         if last_error:
-            raise RuntimeError(f"视频下载探测失败:{last_error}") from last_error
+            raise last_error
     raise RuntimeError("视频下载探测失败:没有可用的播放地址。")
 
 
-async def _download_video(urls: list[str], target_path: Path, cookie_text: str | None) -> None:
+async def _download_video(urls: list[str], target_path: Path) -> None:
     headers = dict(_DEFAULT_HEADERS)
-    normalized = _normalize_cookie(cookie_text or "")
-    if normalized:
-        headers["Cookie"] = normalized
 
     part_path = target_path.with_suffix(target_path.suffix + ".part")
-    if target_path.exists():
-        target_path.unlink()
     if part_path.exists():
         part_path.unlink()
 
     async with httpx.AsyncClient(
         follow_redirects=True,
+        event_hooks={"request": [_check_media_host]},
         headers=headers,
         timeout=httpx.Timeout(120.0, connect=15.0, read=120.0, write=120.0),
         trust_env=False,
@@ -219,8 +248,13 @@ async def _download_video(urls: list[str], target_path: Path, cookie_text: str |
             try:
                 async with client.stream("GET", url) as resp:
                     resp.raise_for_status()
+                    chunks = resp.aiter_bytes(chunk_size=65536)
+                    first = await anext(chunks, b"")
+                    if first[4:8] != b"ftyp":
+                        raise ScrapeError(DouyinIssue(stage="media", reason="incomplete"))
                     with part_path.open("wb") as fh:
-                        async for chunk in resp.aiter_bytes():
+                        fh.write(first)
+                        async for chunk in chunks:
                             if chunk:
                                 fh.write(chunk)
                 part_path.replace(target_path)
@@ -230,7 +264,7 @@ async def _download_video(urls: list[str], target_path: Path, cookie_text: str |
                 if part_path.exists():
                     part_path.unlink()
         if last_error:
-            raise RuntimeError(f"下载失败:{last_error}") from last_error
+            raise ScrapeError(DouyinIssue.from_error("media", last_error)) from None
     raise RuntimeError("下载失败:没有可用的播放地址。")
 
 
@@ -316,7 +350,9 @@ def _build_result(
         creator_handle=handle,
         creator_name=str(author.get("nickname") or handle.lstrip("@") or "未知作者"),
         creator_region=(author.get("ip_location") or None),
-        creator_verified=bool(author.get("custom_verify") or author.get("enterprise_verify_reason")),
+        creator_verified=bool(
+            author.get("custom_verify") or author.get("enterprise_verify_reason")
+        ),
         creator_followers=int(author.get("follower_count") or 0),
         creator_total_likes=int(author.get("total_favorited") or 0),
         title=title,

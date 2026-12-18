@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from voxpress.config import settings as config
 from voxpress.db import get_session
-from voxpress.errors import CookieInvalid, CookieMissing, InvalidCookieFile
+from voxpress.douyin_access import DouyinIssue, ScrapeError
+from voxpress.errors import ApiError, CookieInvalid, CookieMissing, InvalidCookieFile
 from voxpress.creator_sync import fetch_creator_page
 from voxpress.models import Creator, SettingEntry, Video
-from voxpress.pipeline.douyin_video import probe_video_access
+from voxpress.pipeline.douyin_video import probe_creator_access, probe_video_access
+from voxpress.pipeline.douyin_web import browser_cookies
 from voxpress.pipeline.youtube_ytdlp import (
     YouTubeExtractError,
     YouTubeTranscriptError,
@@ -29,6 +33,7 @@ from voxpress.schemas import (
     CookieSettings,
     CorrectorSettings,
     DashScopeSettingsOut,
+    DouyinCookieSettings,
     LlmSettings,
     OssSettingsOut,
     PromptSettings,
@@ -73,7 +78,7 @@ _DEFAULTS: SettingsOut = SettingsOut(
     article=ArticleSettings(),
     prompt=PromptSettings(),
     topic_taxonomy=TopicTaxonomySettings(),
-    cookie=CookieSettings(),
+    cookie=DouyinCookieSettings(),
     youtube_cookie=CookieSettings(),
     youtube_proxy=YouTubeProxySettings(),
     dashscope=DashScopeSettingsOut(),
@@ -147,16 +152,18 @@ async def post_cookie(
         raise InvalidCookieFile("cookies.txt 文件为空")
     if not _looks_like_cookie_payload(text):
         raise InvalidCookieFile("请上传浏览器导出的 cookies.txt 文件")
+    if len(text.encode()) > 256 * 1024:
+        raise InvalidCookieFile("抖音 Cookie 超过 256 KB，原配置未更改。请只导出当前站点。")
+    if not browser_cookies(text):
+        raise InvalidCookieFile("文件中没有适用于抖音网页的有效条目，原配置未更改。")
 
-    existing = await s.get(SettingEntry, "cookie")
-    current = dict(existing.value) if existing else {}
     await _save(
         s,
         "cookie",
         {
-            **current,
             "text": text,
             "source_name": filename,
+            "upload_id": str(uuid4()),
         },
     )
     await s.commit()
@@ -283,31 +290,57 @@ async def test_cookie(s: AsyncSession = Depends(get_session)) -> dict:
 
     checked_at = datetime.now(tz=timezone.utc)
     sample_sec_uid = await _pick_cookie_test_creator(s)
-    sample_video_url = await _pick_cookie_test_video(s)
+    sample_video_url = await _pick_cookie_test_video(s) if config.douyin_client == "f2" else None
+    # Do not hold the connection or a row lock during outbound requests.
+    await s.rollback()
 
+    issue = None
+    stage = "profile"
     try:
-        page = await fetch_creator_page(sample_sec_uid, cookie_text=cookie_text, max_videos=1)
-        if page.videos:
-            sample_video_url = page.videos[0].source_url
-        if not sample_video_url:
-            raise CookieInvalid("Cookie 已通过创作者主页抓取，但当前没有可用于验证的视频样本。")
-        video_probe = await probe_video_access(sample_video_url, cookie_text=cookie_text)
-    except CookieInvalid:
-        await _save_cookie_test_result(s, current, status="expired", checked_at=checked_at)
-        await s.commit()
-        raise
-    except Exception as e:
-        await _save_cookie_test_result(s, current, status="expired", checked_at=checked_at)
-        await s.commit()
-        raise CookieInvalid(str(e)) from e
+        if config.douyin_client == "browser":
+            creator_name, video_title = await probe_creator_access(sample_sec_uid, cookie_text)
+        else:
+            page = await fetch_creator_page(sample_sec_uid, cookie_text=cookie_text, max_videos=1)
+            if not page.complete:
+                raise ScrapeError(page.issue or DouyinIssue(stage="posts", reason="incomplete"))
+            if page.videos:
+                sample_video_url = page.videos[0].source_url
+            if not sample_video_url:
+                raise ScrapeError(DouyinIssue(stage="posts", reason="no_sample"))
+            stage = "detail"
+            video_probe = await probe_video_access(sample_video_url, cookie_text=cookie_text)
+            creator_name, video_title = page.creator.name, video_probe["title"]
+    except Exception as exc:
+        issue = DouyinIssue.from_error(stage, exc)
 
-    await _save_cookie_test_result(s, current, status="ok", checked_at=checked_at)
+    # A newer upload (even of the same file) or completed test wins.
+    row = await s.get(SettingEntry, "cookie", with_for_update=True, populate_existing=True)
+    if not row or row.value != current:
+        raise ApiError("Cookie 或测试结果已更新，请以最新状态为准。", code="cookie_changed", status_code=409)
+    expired = issue is not None and issue.reason == "auth_required"
+    row.value = {
+        **current,
+        "last_tested_at": checked_at.isoformat(),
+        # Keep the stored enum readable by older deployments.
+        "status": "expired" if expired else "missing" if issue else "ok",
+        "issue": issue.model_dump(exclude={"message"}) if issue else None,
+    }
     await s.commit()
+    if issue:
+        detail = issue.model_dump()
+        if expired:
+            raise CookieInvalid(issue.message, detail=detail)
+        raise ApiError(
+            f"Cookie 已保存，暂时无法验证。{issue.message}",
+            code=f"douyin_{issue.reason}",
+            status_code=504 if issue.reason == "timeout" else 502,
+            detail=detail,
+        )
     return {
         "status": "ok",
-        "detail": "创作者主页抓取和视频下载探测都通过",
-        "creator_sample": page.creator.name,
-        "video_sample": video_probe["title"],
+        "detail": "博主资料、作品列表和样本视频均可访问",
+        "creator_sample": creator_name,
+        "video_sample": video_title,
     }
 
 
@@ -374,6 +407,13 @@ def _normalize_settings_dict(data: dict) -> dict:
     cookie = _normalize_cookie_settings(
         {**_DEFAULTS.cookie.model_dump(mode="json"), **dict(normalized.get("cookie") or {})}
     )
+    if cookie.get("issue"):
+        cookie["status"] = "expired" if cookie["issue"]["reason"] == "auth_required" else "unverified"
+    elif cookie["status"] == "expired":
+        # Before stage-specific checks even a network timeout was recorded as expired.
+        cookie["status"] = "unverified"
+    elif cookie["status"] == "missing" and (cookie.get("source_name") or cookie.get("text")):
+        cookie["status"] = "untested"
     normalized["cookie"] = cookie
 
     youtube_cookie = _normalize_cookie_settings(
@@ -475,7 +515,7 @@ async def _save_cookie_test_result(
     s: AsyncSession,
     current: dict,
     *,
-    key: str = "cookie",
+    key: str,
     status: str,
     checked_at: datetime,
 ) -> None:
@@ -574,14 +614,14 @@ def _sanitize_cookie_payload(
         line = raw.strip()
         if not line:
             continue
-        if line.startswith("#"):
+        if line.startswith("#") and not line.startswith("#HttpOnly_"):
             kept.append(raw)
             continue
-        parts = raw.split("\t")
-        if len(parts) < 7:
+        parts = raw.removeprefix("#HttpOnly_").split("\t")
+        if len(parts) < 7 or not parts[5]:
             continue
-        domain = parts[0].strip().lower()
-        if not any(item in domain for item in domains):
+        domain = parts[0].strip().lower().lstrip(".")
+        if not any(domain == item or domain.endswith("." + item) for item in domains):
             continue
         kept.append(raw)
         saw_cookie_row = True

@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     creator_auto_task_recent_count: int = Field(default=1, ge=1, le=20)
     creator_backfill_retry_attempts: int = Field(default=20, ge=1, le=240)
     creator_backfill_retry_interval_sec: int = Field(default=30, ge=5, le=3600)
+    douyin_client: Literal["browser", "f2"] = "browser"
+    douyin_browser_socket: Path | None = None
     youtube_audio_enabled: bool = True
     oss_region: str | None = None
     oss_endpoint: str | None = None
@@ -68,7 +70,7 @@ class Settings(BaseSettings):
     oss_access_key_secret: str | None = None
     oss_sign_expires_sec: int = Field(default=3600, ge=60, le=86_400)
     # "stub" = hardcoded placeholder pipeline (default, safe)
-    # "real" = f2 Douyin API + direct media download + DashScope ASR + DashScope Qwen
+    # "real" = Douyin web + direct media download + DashScope ASR + DashScope Qwen
     pipeline: Literal["stub", "real"] = "stub"
 
     @property

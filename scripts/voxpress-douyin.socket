@@ -1,0 +1,13 @@
+[Unit]
+Description=SpeechFolio Douyin page reader
+
+[Socket]
+ListenStream=/run/voxpress-douyin.sock
+SocketGroup=work
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

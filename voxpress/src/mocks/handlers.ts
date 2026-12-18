@@ -433,7 +433,7 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
       if (typeof File !== 'undefined' && file instanceof File) sourceName = file.name;
     }
     settings = deepMerge(settings, {
-      cookie: { status: 'ok', source_name: sourceName, last_tested_at: settings.cookie.last_tested_at },
+      cookie: { status: 'untested', source_name: sourceName, last_tested_at: null, issue: null },
     });
     return delay({ status: 'ok', source_name: sourceName });
   }
@@ -446,6 +446,7 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
       cookie: {
         status: 'ok',
         source_name: settings.cookie.source_name,
+        issue: null,
         last_tested_at: new Date().toISOString(),
       },
     });

@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from voxpress.config import settings as app_settings
+from voxpress.douyin_access import DouyinIssue
 from voxpress.prompts import (
     DEFAULT_BACKGROUND_NOTES_TEMPLATE,
     DEFAULT_ORGANIZER_TEMPLATE,
@@ -525,6 +526,11 @@ class CookieSettings(BaseModel):
     source_name: str | None = None
 
 
+class DouyinCookieSettings(CookieSettings):
+    status: Literal["missing", "untested", "ok", "expired", "unverified"] = "missing"
+    issue: DouyinIssue | None = None
+
+
 class YouTubeProxySettings(BaseModel):
     url: str = ""
 
@@ -566,7 +572,7 @@ class SettingsOut(BaseModel):
     article: ArticleSettings
     prompt: PromptSettings
     topic_taxonomy: TopicTaxonomySettings
-    cookie: CookieSettings
+    cookie: DouyinCookieSettings
     youtube_cookie: CookieSettings
     youtube_proxy: YouTubeProxySettings
     dashscope: DashScopeSettingsOut
@@ -581,7 +587,6 @@ class SettingsPatch(BaseModel):
     article: ArticleSettings | None = None
     prompt: PromptSettingsPatch | None = None
     topic_taxonomy: TopicTaxonomySettingsPatch | None = None
-    cookie: CookieSettings | None = None
     youtube_cookie: CookieSettings | None = None
     youtube_proxy: YouTubeProxySettings | None = None
     dashscope: DashScopeSettingsPatch | None = None

@@ -5,8 +5,8 @@ decide what to do with it server-side. Returns either a kicked-off task
 (`kind: "video"`) or a creator id the UI should navigate to (`kind:
 "creator"`).
 
-Creator flow: f2 (signed web-API scraper) pulls real profile + video list.
-Video flow: yt-dlp handles the download when the task runs.
+Creator flow: read the profile and list of works.
+Video flow: the worker downloads the selected video when the task runs.
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ async def resolve_link(
         )
         return {"kind": "video", "task_id": str(task.id)}
 
-    # Creator: scrape via f2 (signs Douyin's web API with ms_token/a_bogus).
+    # Creator: load a scoped profile and its recent videos.
     assert info.external_id, "classifier should always produce sec_uid for creators"
     existing_creator = await s.scalar(
         select(Creator).where(Creator.platform == "douyin", Creator.external_id == info.external_id)
@@ -125,7 +125,7 @@ async def resolve_link(
             elapsed_ms,
         )
         raise CreatorResolveTimeout(
-            "创作者主页同步超时，请稍后重试。通常是抖音响应较慢，或当前 Cookie 已失效。",
+            "读取抖音创作者主页超时，请稍后重试。",
             detail={
                 "stage": "creator_scrape",
                 "timeout_sec": settings.creator_resolve_timeout_sec,

@@ -3,8 +3,23 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Page, PageHead } from '@/layouts/AppShell';
 import { Box, Button, Chip, Divider, Field, Input, Row, Select, Textarea } from '@/components/primitives';
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import type { Settings as SettingsT } from '@/types/api';
+
+function cookieLabel(cookie: SettingsT['cookie']) {
+  switch (cookie.status) {
+    case 'ok': return '验证通过';
+    case 'expired': return '需重新登录';
+    case 'untested': return '已保存，待验证';
+    case 'unverified':
+      if (cookie.issue?.reason === 'access_denied' || cookie.issue?.reason === 'client_unrecognized') {
+        return '访问受限';
+      }
+      if (cookie.issue?.reason === 'rate_limited') return '请求受限';
+      return '暂未验证';
+    default: return '未导入';
+  }
+}
 
 export function SettingsPage() {
   const qc = useQueryClient();
@@ -37,16 +52,27 @@ export function SettingsPage() {
         const form = new FormData();
         form.append('file', cookieFile);
         await api.postForm('/api/cookie', form);
-      } else if (!settings?.cookie.source_name) {
+      } else if (!settings || settings.cookie.status === 'missing') {
         throw new Error('请先选择 cookies.txt 文件');
       }
-      return api.post<{ status: string; detail?: string }>('/api/cookie/test');
+      try {
+        return await api.post<{ status: string; detail?: string }>('/api/cookie/test');
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+        throw new Error('Cookie 已保存，未收到验证结果。请检查网络后重新测试。');
+      }
     },
     onSuccess: (r) =>
       r.status === 'ok'
         ? toast.success(r.detail ? `Cookie 测试通过 · ${r.detail}` : 'Cookie 测试通过')
-        : toast.error('Cookie 已过期'),
-    onError: (err: Error) => toast.error(err.message || 'Cookie 测试失败'),
+        : toast.warning(r.detail || '暂时无法验证 Cookie，请稍后重试。'),
+    onError: (err: Error) => {
+      if (err instanceof ApiError && err.code.startsWith('douyin_')) {
+        toast.warning(err.message);
+      } else {
+        toast.error(err.message || 'Cookie 测试失败');
+      }
+    },
     onSettled: async () => {
       setCookieFile(null);
       if (cookieInputRef.current) cookieInputRef.current.value = '';
@@ -122,14 +148,10 @@ export function SettingsPage() {
     );
   }
 
-  const cookieChip =
-    settings.cookie.status === 'ok' ? (
-      <Chip variant="ok">已连接</Chip>
-    ) : settings.cookie.status === 'expired' ? (
-      <Chip variant="warn">已过期</Chip>
-    ) : (
-      <Chip variant="warn">未导入</Chip>
-    );
+  const cookie = settings.cookie;
+  const cookieHint = cookie.issue?.message ?? (cookie.status === 'unverified'
+    ? '上次测试未记录失败原因，无法判断登录是否失效。请直接重新测试。'
+    : null);
   const youtubeCookieChip =
     settings.youtube_cookie.status === 'ok' ? (
       <Chip variant="ok">已连接</Chip>
@@ -518,19 +540,21 @@ export function SettingsPage() {
           <div>
             <strong style={{ fontSize: 14 }}>抖音 Cookie</strong>
             <div style={{ color: 'var(--vp-ink-3)', fontSize: 11.5 }}>
-              访问创作者主页 / 下载视频需要
+              {testCookie.isPending ? '正在检查登录状态、作品列表和视频播放地址，可能需要几十秒。' : '用于读取创作者主页和下载视频'}
             </div>
           </div>
-          {cookieChip}
+          {testCookie.isPending
+            ? <Chip variant="accent">验证中</Chip>
+            : <Chip variant={cookie.status === 'ok' ? 'ok' : 'warn'}>{cookieLabel(cookie)}</Chip>}
         </Row>
         <Divider />
         <Field
           label="导入 cookies.txt"
           help={
-            settings.cookie.last_tested_at
-              ? `当前文件 ${settings.cookie.source_name ?? '已导入'} · 上次测试 ${new Date(settings.cookie.last_tested_at).toLocaleString('zh-CN')}`
-              : settings.cookie.source_name
-                ? `当前文件 ${settings.cookie.source_name} · 尚未测试`
+            cookie.last_tested_at
+              ? `上次测试 ${new Date(cookie.last_tested_at).toLocaleString('zh-CN')}`
+              : cookie.status !== 'missing'
+                ? '文件已保存，点击「重新测试」检查抖音访问情况。'
                 : '请上传当前 douyin.com 站点导出的 Netscape cookies.txt，不要用 Export All Cookies'
           }
         >
@@ -554,23 +578,32 @@ export function SettingsPage() {
                 color: 'var(--vp-ink-2)',
                 fontFamily: 'var(--vp-font-mono)',
                 fontSize: 12,
+                overflowWrap: 'anywhere',
               }}
             >
               {cookieFile
                 ? `已选择 ${cookieFile.name}`
-                : settings.cookie.source_name
-                  ? `当前已导入 ${settings.cookie.source_name}`
+                : cookie.status !== 'missing'
+                  ? `已保存 ${cookie.source_name ?? '抖音 Cookie'}`
                   : '尚未选择 cookies.txt 文件'}
             </div>
+            {cookieHint && !testCookie.isPending && !cookieFile && (
+              <div role="status" style={{
+                color: 'var(--vp-ink-2)', fontSize: 13, lineHeight: 1.6,
+                borderLeft: '3px solid var(--vp-warn)', paddingLeft: 10,
+              }}>
+                {cookieHint}
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <Button onClick={() => cookieInputRef.current?.click()}>
+              <Button disabled={testCookie.isPending} onClick={() => cookieInputRef.current?.click()}>
                 选择 cookies.txt
               </Button>
               <Button
                 variant="primary"
                 disabled={
                   testCookie.isPending ||
-                  (!cookieFile && !settings.cookie.source_name)
+                  (!cookieFile && cookie.status === 'missing')
                 }
                 onClick={() => testCookie.mutate()}
               >

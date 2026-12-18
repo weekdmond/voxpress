@@ -1,0 +1,51 @@
+"""Douyin page reader. No shared browser or per-account data in global state."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from voxpress.config import settings
+from voxpress.douyin_access import DouyinIssue, ScrapeError
+from voxpress.pipeline.douyin_web import MAX_OUTPUT, browse
+from voxpress.tenancy import require_tenant
+
+# Cap the local Chromium footprint across this process's tenants.
+_slots = asyncio.Semaphore(2)
+
+
+async def _request(payload: dict) -> dict:
+    path = settings.douyin_browser_socket
+    if path is None:
+        return await browse(payload)
+    reader, writer = await asyncio.open_unix_connection(path, limit=MAX_OUTPUT)
+    try:
+        writer.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
+        await writer.drain()
+        data = await reader.readline()
+        if not data or len(data) > MAX_OUTPUT:
+            raise ValueError("Empty or oversized browser response")
+        return json.loads(data)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def read_page(mode: str, target: str, cookie: str, limit: int | None = 1) -> dict:
+    require_tenant()
+    stage = "detail" if mode == "video" else "profile"
+    timeout = 480 if limit is None else 65 if mode == "check" else 45
+    try:
+        async with asyncio.timeout(timeout), _slots:
+            payload = await _request(dict(mode=mode, target=target, cookie=cookie, limit=limit))
+        if not isinstance(payload, dict):
+            raise ValueError("Unexpected browser response")
+        if payload.get("issue"):
+            issue = DouyinIssue.model_validate(payload["issue"])
+            if not (mode == "user" and payload.get("user") and payload.get("aweme_list")):
+                raise ScrapeError(issue)
+        return payload
+    except TimeoutError:
+        raise ScrapeError(DouyinIssue(stage=stage, reason="timeout")) from None
+    except (OSError, ValueError):
+        raise ScrapeError(DouyinIssue(stage=stage, reason="browser_unavailable")) from None
