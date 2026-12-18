@@ -23,5 +23,5 @@ def test_transcribe_done_detail_names_youtube_sources() -> None:
         "YouTube 字幕转写完成 · 1 段"
     )
     assert _transcribe_done_detail(TranscriptResult(segments=[(0, "a")], source="youtube_audio_fallback")) == (
-        "YouTube 无字幕，音频转写完成 · 1 段"
+        "YouTube 音频转写完成 · 1 段"
     )

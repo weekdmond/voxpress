@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -20,6 +22,8 @@ from voxpress.models import SettingEntry
 from voxpress.pipeline.protocols import Extractor, ExtractorResult, TranscriptResult
 from voxpress.pipeline.youtube_oembed import fetch_oembed_video
 from voxpress.pipeline.youtube_url import (
+    ResolvedYouTubeUrl,
+    UnknownYouTubeLink,
     channel_reference,
     is_channel_id,
     resolve_youtube_url,
@@ -37,6 +41,7 @@ class YouTubeTranscriptError(YouTubeExtractError):
 
 
 UNKNOWN_YOUTUBE_PUBLISHED_AT = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_BUNDLED_DENO = Path("/usr/local/lib/voxpress-youtube/deno")
 
 
 @dataclass(frozen=True)
@@ -141,13 +146,53 @@ async def probe_video_metadata_for_cookie_test(url: str, cookie_text: str) -> Yo
     )
 
 
+class _QuietLogger:
+    """yt-dlp prints signed URLs to stderr even in quiet mode."""
+
+    def debug(self, message: str) -> None:
+        pass
+
+    warning = error = debug
+
+
+def _rate_limited(exc: Exception) -> bool:
+    return bool(re.search(r"\b429\b|too many requests", str(exc), re.I))
+
+
+def _failure(operation: str, exc: Exception) -> str:
+    # Never return provider messages, cookies, proxy URLs or signed media links.
+    text = str(exc).lower()
+    if _rate_limited(exc):
+        reason = "请求被限流（HTTP 429），请稍后再试"
+    elif "403" in text:
+        reason = "访问被拒绝（HTTP 403）"
+    elif "requested format" in text or "no video formats" in text:
+        reason = "没有可用的媒体格式，请检查 yt-dlp 和 JavaScript 运行时"
+    elif "private video" in text or "members-only" in text or "age-restricted" in text:
+        reason = "当前账号无权访问此视频"
+    elif any(marker in text for marker in ("sign in", "login", "authentication", "cookies")):
+        reason = "需要登录验证，请检查 YouTube Cookie"
+    elif "ffmpeg" in text or "ffprobe" in text:
+        reason = "音频处理失败，请检查 FFmpeg 和 ffprobe"
+    elif "timeout" in text or "timed out" in text:
+        reason = "网络连接超时，请稍后再试"
+    else:
+        reason = "请检查视频是否可访问及网络设置"
+    return f"YouTube {operation}失败，{reason}"
+
+
 def _base_ytdlp_opts(proxy_url: str | None = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+        "logger": _QuietLogger(),
+        "cachedir": False,
+        "socket_timeout": 15,
+        "retries": 0,
+        "extractor_retries": 0,
+        "fragment_retries": 0,
+        # Use yt-dlp's cookie-aware client defaults and the locally pinned EJS package.
         "js_runtimes": _youtube_js_runtimes(),
-        "remote_components": ["ejs:github"],
     }
     if proxy_url:
         opts["proxy"] = proxy_url
@@ -155,14 +200,11 @@ def _base_ytdlp_opts(proxy_url: str | None = None) -> dict[str, Any]:
 
 
 def _youtube_js_runtimes() -> dict[str, dict[str, str]]:
-    runtimes: dict[str, dict[str, str]] = {}
-    deno_path = shutil.which("deno")
+    deno_path = str(_BUNDLED_DENO) if os.access(_BUNDLED_DENO, os.X_OK) else shutil.which("deno")
     if deno_path:
-        runtimes["deno"] = {"path": deno_path}
+        return {"deno": {"path": deno_path}}
     node_path = shutil.which("node")
-    if node_path:
-        runtimes["node"] = {"path": node_path}
-    return runtimes or {"deno": {}}
+    return {"node": {"path": node_path}} if node_path else {"deno": {}}
 
 
 def _write_youtube_cookie_file(cookie_text: str) -> Path:
@@ -209,28 +251,52 @@ def _youtube_cookie_opts(cookie_text: str | None) -> Iterator[dict[str, str]]:
                 pass
 
 
+def _video_link(url: str) -> ResolvedYouTubeUrl:
+    try:
+        link = resolve_youtube_url(url)
+    except (UnknownYouTubeLink, ValueError):
+        raise YouTubeExtractError("无法识别 YouTube 视频链接。") from None
+    if link.kind != "video" or not link.external_id:
+        raise YouTubeExtractError("请提供 YouTube 单条视频链接。")
+    return link
+
+
+def _check_video(info: Any, link: ResolvedYouTubeUrl) -> None:
+    if not isinstance(info, dict) or info.get("id") != link.external_id:
+        raise YouTubeExtractError("YouTube 返回的视频与目标视频不匹配。")
+
+
 def _probe_video_sync(
     url: str,
     cookie_text: str | None = None,
     *,
     allow_oembed_fallback: bool = True,
-    process: bool = True,
+    process: bool = False,
     proxy_url: str | None = None,
 ) -> YouTubeVideoInfo:
     import yt_dlp
 
+    link = _video_link(url)
     with _youtube_cookie_opts(cookie_text) as cookie_opts:
-        opts = {**_base_ytdlp_opts(proxy_url), **cookie_opts, "skip_download": True, "noplaylist": True}
+        opts = {
+            **_base_ytdlp_opts(proxy_url),
+            **cookie_opts,
+            "skip_download": True,
+            "noplaylist": True,
+            "ignore_no_formats_error": True,
+        }
         with yt_dlp.YoutubeDL(opts) as ydl:
             try:
-                info = ydl.extract_info(url, download=False, process=process)
-            except Exception as exc:  # noqa: BLE001
-                if not allow_oembed_fallback:
-                    raise YouTubeExtractError(f"YouTube 视频元数据读取失败:{str(exc)[:200]}") from exc
+                # Format selection can fail even when all video fields are available.
+                info = ydl.extract_info(link.canonical_url, download=False, process=process)
+            except Exception as exc:
+                error = YouTubeExtractError(_failure("视频元数据读取", exc))
+                if not allow_oembed_fallback or _rate_limited(exc):
+                    raise error from None
                 try:
-                    oembed = asyncio.run(fetch_oembed_video(url, proxy_url=proxy_url))
+                    oembed = asyncio.run(fetch_oembed_video(link.canonical_url, proxy_url=proxy_url))
                 except Exception:
-                    raise YouTubeExtractError(f"YouTube 视频元数据读取失败:{str(exc)[:200]}") from exc
+                    raise error from None
                 return YouTubeVideoInfo(
                     id=oembed.video_id,
                     external_id=strip_youtube_video_pk(oembed.video_id),
@@ -244,8 +310,7 @@ def _probe_video_sync(
                     published_at=UNKNOWN_YOUTUBE_PUBLISHED_AT,
                     channel=_video_channel(oembed.author_url, oembed.author_name, cookie_text, proxy_url),
                 )
-    if not isinstance(info, dict):
-        raise YouTubeExtractError("YouTube 返回空元数据")
+    _check_video(info, link)
     video = _video_from_info(info)
     if is_channel_id(video.channel.channel_id) or not allow_oembed_fallback:
         return video
@@ -295,7 +360,7 @@ def _resolve_channel_sync(
             try:
                 info = ydl.extract_info(url, download=False, process=False)
             except Exception as exc:  # noqa: BLE001
-                raise YouTubeExtractError(f"YouTube 频道解析失败:{str(exc)[:200]}") from exc
+                raise YouTubeExtractError(_failure("频道解析", exc)) from None
     if not isinstance(info, dict):
         raise YouTubeExtractError("YouTube 频道返回空元数据")
     channel = _channel_from_info(info)
@@ -338,7 +403,7 @@ def _fetch_channel_videos_with_opts(
                 info = ydl.extract_info(tab_url, download=False, process=False)
             except Exception as exc:  # noqa: BLE001
                 if tab_url == tab_urls[0]:
-                    raise YouTubeExtractError(f"YouTube 频道作品读取失败:{str(exc)[:200]}") from exc
+                    raise YouTubeExtractError(_failure("频道作品读取", exc)) from None
                 continue
             if not isinstance(info, dict):
                 continue
@@ -382,6 +447,34 @@ def _fetch_channel_videos_with_opts(
     return _checked_channel(channel, url), videos
 
 
+def _subtitle_track(info: dict[str, Any]) -> tuple[str, str] | None:
+    """Choose one track before making any subtitle request, avoiding translation fan-out."""
+    preferred = ("zh-hans", "zh-cn", "zh", "zh-hant", "zh-tw", "en")
+    language = str(info.get("language") or "").lower()
+    choices = []
+    for kind in ("subtitles", "automatic_captions"):
+        for code, formats in (info.get(kind) or {}).items():
+            if not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*", code) or code == "all":
+                continue
+            if not any(f.get("ext") in {"json3", "vtt"} for f in formats or []):
+                continue
+            tag = code.lower().removesuffix("-orig")
+            base = tag.split("-", 1)[0]
+            rank = preferred.index(tag) if tag in preferred else len(preferred)
+            if kind == "subtitles" and (base in {"zh", "en"} or tag == language):
+                group = 0
+            elif code.endswith("-orig") or tag == language:
+                group = 1
+            elif kind == "subtitles":
+                group = 2
+            elif base in {"zh", "en"}:
+                group = 3
+            else:
+                continue
+            choices.append((group, not code.endswith("-orig"), rank, kind, code))
+    return min(choices)[-2:] if choices else None
+
+
 def _fetch_transcript_sync(
     url: str,
     cookie_text: str | None = None,
@@ -389,45 +482,67 @@ def _fetch_transcript_sync(
 ) -> TranscriptResult | None:
     import yt_dlp
 
-    info = resolve_youtube_url(url)
-    video_id = info.external_id or "youtube"
-    settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
-    subtitle_template = str(settings.tenant_audio_dir / f"youtube_{video_id}.%(ext)s")
-    for existing in settings.tenant_audio_dir.glob(f"youtube_{video_id}.*"):
-        try:
-            existing.unlink()
-        except OSError:
-            pass
-    with _youtube_cookie_opts(cookie_text) as cookie_opts:
+    link = _video_link(url)
+    root = settings.tenant_audio_dir
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix=".yt-sub-") as tmp, _youtube_cookie_opts(cookie_text) as auth:
         opts = {
             **_base_ytdlp_opts(proxy_url),
-            **cookie_opts,
+            **auth,
             "skip_download": True,
             "noplaylist": True,
             "ignore_no_formats_error": True,
             "writesubtitles": True,
             "writeautomaticsub": True,
-            "subtitleslangs": ["zh-Hans", "zh-CN", "zh", "en"],
-            "subtitlesformat": "json3/vtt/best",
-            "outtmpl": {"default": subtitle_template},
+            "subtitlesformat": "json3/vtt",
+            "outtmpl": str(Path(tmp) / "sub.%(ext)s"),
         }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            try:
-                ydl.extract_info(url, download=True)
-            except Exception as exc:  # noqa: BLE001
-                raise YouTubeTranscriptError(f"YouTube 字幕读取失败:{str(exc)[:200]}") from exc
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(link.canonical_url, download=False, process=False)
+                _check_video(info, link)
+                track = _subtitle_track(info)
+                if track is None:
+                    return None
+                kind, code = track
+                ydl.params["subtitleslangs"] = [code]
+                ydl.params["writesubtitles"] = kind == "subtitles"
+                ydl.params["writeautomaticsub"] = kind == "automatic_captions"
+                ydl.process_ie_result(info, download=True)
+        except YouTubeExtractError:
+            raise
+        except Exception as exc:
+            raise YouTubeTranscriptError(_failure("字幕读取", exc)) from None
 
-    candidates = sorted(settings.tenant_audio_dir.glob(f"youtube_{video_id}.*"))
-    for candidate in candidates:
-        if candidate.suffix == ".json3":
-            result = _parse_json3(candidate)
-            if result is not None:
-                return result
-        if candidate.suffix == ".vtt":
-            result = _parse_vtt(candidate)
-            if result is not None:
-                return result
-    return None
+        for path in Path(tmp).iterdir():
+            if path.suffix in {".json3", ".vtt"}:
+                result = _parse_json3(path) if path.suffix == ".json3" else _parse_vtt(path)
+                if result:
+                    return result
+        raise YouTubeTranscriptError("YouTube 字幕下载结果为空或无法解析")
+
+
+def validate_youtube_audio(path: Path) -> None:
+    if not path.is_file() or not path.stat().st_size:
+        raise YouTubeExtractError("YouTube 音频下载未生成完整的 M4A 文件")
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=codec_type:format=format_name,duration", "-of", "json", str(path)],
+            check=True, capture_output=True, timeout=15,
+        )
+        data = json.loads(probe.stdout)
+        if (
+            "m4a" in data["format"]["format_name"].split(",")
+            and float(data["format"]["duration"]) > 0
+            and any(stream["codec_type"] == "audio" for stream in data["streams"])
+        ):
+            return
+    except FileNotFoundError:
+        raise YouTubeExtractError("无法校验 YouTube 音频，请安装 ffprobe") from None
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        pass
+    raise YouTubeExtractError("YouTube 音频校验失败，请检查文件格式、时长和音轨")
 
 
 def _extract_audio_sync(
@@ -437,42 +552,30 @@ def _extract_audio_sync(
 ) -> ExtractorResult:
     import yt_dlp
 
-    settings.tenant_audio_dir.mkdir(parents=True, exist_ok=True)
-    settings.tenant_video_dir.mkdir(parents=True, exist_ok=True)
-    info = resolve_youtube_url(url)
-    external_id = info.external_id or "%(id)s"
-    out_template = str(settings.tenant_video_dir / f"youtube_{external_id}.%(ext)s")
-    with _youtube_cookie_opts(cookie_text) as cookie_opts:
+    link = _video_link(url)
+    root = settings.tenant_audio_dir
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix=".yt-audio-") as tmp, _youtube_cookie_opts(cookie_text) as auth:
         opts = {
             **_base_ytdlp_opts(proxy_url),
-            **cookie_opts,
-            "format": "bestaudio/best",
-            "outtmpl": out_template,
-            "quiet": True,
-            "no_warnings": True,
+            **auth,
+            "format": "bestaudio[ext=m4a]/bestaudio/best[acodec!=none]",
+            "outtmpl": str(Path(tmp) / "audio.%(ext)s"),
             "noplaylist": True,
-            "postprocessors": [
-                {"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "0"},
-            ],
+            "skip_unavailable_fragments": False,
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
         }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            try:
-                raw = ydl.extract_info(url, download=True)
-            except Exception as exc:  # noqa: BLE001
-                raise YouTubeExtractError(f"YouTube 音频下载失败:{str(exc)[:200]}") from exc
-    if not isinstance(raw, dict):
-        raise YouTubeExtractError("YouTube 音频下载返回空元数据")
-    video = _video_from_info(raw)
-    downloaded = settings.tenant_video_dir / f"youtube_{video.external_id}.m4a"
-    audio_path = settings.tenant_audio_dir / f"{video.id}.m4a"
-    if downloaded.exists():
-        if audio_path.exists():
-            audio_path.unlink()
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                raw = ydl.extract_info(link.canonical_url, download=True)
+        except Exception as exc:
+            raise YouTubeExtractError(_failure("音频下载", exc)) from None
+        _check_video(raw, link)
+        video = _video_from_info(raw)
+        downloaded = Path(tmp) / "audio.m4a"
+        validate_youtube_audio(downloaded)
+        audio_path = root / f"{video.id}.m4a"
         downloaded.replace(audio_path)
-    elif not audio_path.exists():
-        matches = list(settings.tenant_video_dir.glob(f"youtube_{video.external_id}.*"))
-        if matches:
-            matches[0].replace(audio_path)
     return _extractor_result_from_video(video, audio_path=audio_path)
 
 
@@ -517,7 +620,7 @@ def _video_from_info(info: dict[str, Any], *, channel: YouTubeChannelInfo | None
         likes=int(info.get("like_count") or 0),
         comments=int(info.get("comment_count") or 0),
         cover_url=info.get("thumbnail"),
-        source_url=str(info.get("webpage_url") or info.get("url") or f"https://www.youtube.com/watch?v={external_id}"),
+        source_url=f"https://www.youtube.com/watch?v={external_id}",
         published_at=_coerce_published_at(info),
         channel=channel_info,
     )
@@ -613,31 +716,31 @@ def _enrich_video_info(
         )
         if scraped_published_at is None:
             return video
-        return YouTubeVideoInfo(
-            id=video.id,
-            external_id=video.external_id,
-            title=video.title,
-            duration_sec=video.duration_sec,
-            plays=video.plays,
-            likes=video.likes,
-            comments=video.comments,
-            cover_url=video.cover_url,
-            source_url=video.source_url,
-            published_at=scraped_published_at,
-            channel=channel,
-        )
-    return YouTubeVideoInfo(
-        id=enriched.id,
-        external_id=enriched.external_id,
-        title=enriched.title or video.title,
-        duration_sec=enriched.duration_sec or video.duration_sec,
-        plays=enriched.plays or video.plays,
-        likes=enriched.likes or video.likes,
-        comments=enriched.comments or video.comments,
-        cover_url=enriched.cover_url or video.cover_url,
-        source_url=enriched.source_url or video.source_url,
-        published_at=enriched.published_at or video.published_at,
-        channel=channel,
+        return replace(video, published_at=scraped_published_at, channel=channel)
+    return merge_video_metadata(replace(video, channel=channel), enriched)
+
+
+def merge_video_metadata(video: YouTubeVideoInfo, details: YouTubeVideoInfo) -> YouTubeVideoInfo:
+    """Keep the feed identity and publication time when filling in missing details."""
+    if video.id != details.id or (
+        is_channel_id(details.channel.channel_id)
+        and is_channel_id(video.channel.channel_id)
+        and details.channel.channel_id != video.channel.channel_id
+    ):
+        return video
+    published_at = video.published_at
+    if published_at == UNKNOWN_YOUTUBE_PUBLISHED_AT:
+        published_at = details.published_at
+    return replace(
+        video,
+        title=details.title or video.title,
+        duration_sec=details.duration_sec or video.duration_sec,
+        plays=details.plays or video.plays,
+        likes=details.likes or video.likes,
+        comments=details.comments or video.comments,
+        cover_url=details.cover_url or video.cover_url,
+        source_url=details.source_url or video.source_url,
+        published_at=published_at,
     )
 
 
@@ -846,62 +949,57 @@ def _coerce_published_at(info: dict[str, Any]) -> datetime:
 
 def _parse_json3(path: Path) -> TranscriptResult | None:
     try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("events"), list):
         return None
     segments: list[tuple[int, str]] = []
-    for event in data.get("events") or []:
-        if not isinstance(event, dict):
+    for event in data["events"]:
+        if not isinstance(event, dict) or not isinstance(event.get("segs"), list):
             continue
-        parts = event.get("segs") or []
-        text = "".join(str(part.get("utf8") or "") for part in parts if isinstance(part, dict)).strip()
-        if not text:
+        try:
+            ts = max(0, int(event.get("tStartMs", 0)) // 1000)
+        except (TypeError, ValueError, OverflowError):
             continue
-        ts = int((event.get("tStartMs") or 0) / 1000)
-        segments.append((ts, text))
+        text = "".join(
+            part["utf8"] for part in event["segs"]
+            if isinstance(part, dict) and isinstance(part.get("utf8"), str)
+        ).strip()
+        if text:
+            segments.append((ts, text))
     return TranscriptResult(segments=segments, source="youtube_subtitle") if segments else None
 
 
 def _parse_vtt(path: Path) -> TranscriptResult | None:
     try:
-        lines = path.read_text().splitlines()
-    except OSError:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    if not lines or not lines[0].startswith("WEBVTT"):
         return None
     segments: list[tuple[int, str]] = []
-    current_ts = 0
+    current_ts: int | None = None
     current_text: list[str] = []
-    for line in lines:
+    previous_line = ""
+    for line in [*lines[1:], ""]:
         line = line.strip()
-        if not line or line == "WEBVTT" or line.startswith("Kind:") or line.startswith("Language:"):
-            if current_text:
-                segments.append((current_ts, " ".join(current_text).strip()))
-                current_text = []
+        if not line or "-->" in line:
+            if current_ts is not None and current_text:
+                # Rolling cues repeat the previous cue's last line before adding new text.
+                if len(current_text) > 1 and current_text[0] == previous_line:
+                    current_text.pop(0)
+                segments.append((current_ts, " ".join(current_text)))
+                previous_line = current_text[-1]
+            current_text = []
+            current_ts = None
+            match = re.match(r"(?:(\d+):)?(\d{2}):(\d{2})[.,]\d+\s+-->\s+\d", line)
+            if match:
+                h, m, sec = match.groups(default="0")
+                current_ts = int(h) * 3600 + int(m) * 60 + int(sec)
             continue
-        if "-->" in line:
-            if current_text:
-                segments.append((current_ts, " ".join(current_text).strip()))
-                current_text = []
-            current_ts = _parse_vtt_ts(line.split("-->", 1)[0].strip())
-            continue
-        if line.isdigit():
-            continue
-        cleaned = re.sub(r"<[^>]+>", "", line).strip()
-        if cleaned:
-            current_text.append(cleaned)
-    if current_text:
-        segments.append((current_ts, " ".join(current_text).strip()))
+        if current_ts is not None:
+            cleaned = html.unescape(re.sub(r"<[^>]+>", "", line)).strip()
+            if cleaned:
+                current_text.append(cleaned)
     return TranscriptResult(segments=segments, source="youtube_subtitle") if segments else None
-
-
-def _parse_vtt_ts(raw: str) -> int:
-    parts = raw.replace(",", ".").split(":")
-    try:
-        if len(parts) == 3:
-            h, m, s = parts
-            return int(h) * 3600 + int(m) * 60 + int(float(s))
-        if len(parts) == 2:
-            m, s = parts
-            return int(m) * 60 + int(float(s))
-    except ValueError:
-        return 0
-    return 0

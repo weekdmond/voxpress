@@ -198,7 +198,7 @@ def _transcribe_done_detail(transcript) -> str:
     if source == "youtube_subtitle":
         return f"YouTube 字幕转写完成 · {len(transcript.segments)} 段"
     if source == "youtube_audio_fallback":
-        return f"YouTube 无字幕，音频转写完成 · {len(transcript.segments)} 段"
+        return f"YouTube 音频转写完成 · {len(transcript.segments)} 段"
     return f"转写完成 · {len(transcript.segments)} 段"
 
 

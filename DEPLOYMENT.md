@@ -38,6 +38,7 @@
 - 媒体缓存：`/var/voxpress/{audio,video}`
 - systemd 单元：`voxpress-api.service`、`voxpress-worker.service`
 - 抖音浏览器首次发布前，从已审核的发布包运行 `sudo bash scripts/install-douyin-browser.sh` 准备 `voxpress-douyin.socket`。Playwright 升级后重新执行。详见[网页接入部署与回退](docs/upgrades/2026-12-18-douyin-browser.md)。
+- YouTube 媒体兼容性更新首次发布前，在生产主机运行 `sudo bash scripts/install-youtube-runtime.sh`，为后端单独安装 Deno 并检查 FFmpeg 工具。详见[YouTube 媒体发布与回退](docs/upgrades/2026-12-18-youtube-media.md)。
 - Nginx：listen `0.0.0.0:8080`（**不是** 80/443），配置 `/etc/nginx/sites-available/voxpress`
 
 **PG 机（`43.98.194.178`）**：

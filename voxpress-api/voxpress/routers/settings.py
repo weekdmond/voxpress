@@ -268,9 +268,10 @@ async def test_youtube_cookie(s: AsyncSession = Depends(get_session)) -> dict:
     await _save_cookie_test_result(s, current, key="youtube_cookie", status="ok", checked_at=checked_at)
     await s.commit()
     if transcript is None:
+        fallback = "转写任务将尝试使用音频" if config.youtube_audio_enabled else "当前未启用音频转写"
         return {
             "status": "ok",
-            "detail": "YouTube Cookie 可读取元数据；样本未检测到可用字幕，无字幕视频会直接失败",
+            "detail": f"YouTube 可读取元数据，样本未检测到可用字幕，{fallback}",
             "video_sample": video.title,
         }
     return {

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import importlib
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from voxpress.models import Creator, Task, Video
 from voxpress.pipeline.protocols import TranscriptResult
 from voxpress.pipeline.runner import TaskRunner, VideoContext
-from voxpress.pipeline.youtube_ytdlp import YouTubeTranscriptError
+from voxpress.pipeline.youtube_ytdlp import YouTubeExtractError, YouTubeTranscriptError
 
 runner_module = importlib.import_module("voxpress.pipeline.runner")
 
@@ -55,7 +56,8 @@ async def test_youtube_transcribe_prefers_subtitles_without_preparing_audio(monk
     assert await runner.transcribe_inline(uuid4(), "test-owner") is transcript
 
 
-async def test_youtube_transcribe_falls_back_to_audio_when_subtitles_missing(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("limited", [False, True])
+async def test_youtube_transcribe_falls_back_to_audio(monkeypatch, tmp_path, limited) -> None:
     runner = TaskRunner()
     source_url = "https://www.youtube.com/watch?v=KJ-efTR7WxM"
     calls: list[str] = []
@@ -66,6 +68,8 @@ async def test_youtube_transcribe_falls_back_to_audio_when_subtitles_missing(mon
         return ctx
 
     async def fake_fetch_transcript(_url: str):
+        if limited:
+            raise YouTubeTranscriptError("YouTube 字幕读取失败，请求被限流（HTTP 429）")
         return None
 
     async def fake_prepare_audio(_task_id, _owner):
@@ -105,11 +109,27 @@ async def test_youtube_transcribe_falls_back_to_audio_when_subtitles_missing(mon
 
     assert transcript.raw_text == "音频兜底"
     assert transcript.source == "youtube_audio_fallback"
+    reason = "YouTube 字幕读取失败，请求被限流（HTTP 429）" if limited else "YouTube 未检测到可用字幕"
     assert calls == [
-        "YouTube 未检测到可用字幕，切换音频下载与 ASR 转写",
+        f"{reason}，切换音频下载与 ASR 转写",
         "prepare_audio",
         "transcribe:zh:None",
     ]
+
+
+async def test_youtube_audio_failure_preserves_subtitle_error(monkeypatch) -> None:
+    runner = TaskRunner()
+    ctx = _youtube_context("https://www.youtube.com/watch?v=KJ-efTR7WxM")
+    monkeypatch.setattr(runner, "_load_video_context", AsyncMock(return_value=ctx))
+    monkeypatch.setattr(runner, "_set_task_detail", AsyncMock())
+    monkeypatch.setattr(runner_module.app_settings, "youtube_audio_enabled", True)
+    monkeypatch.setattr(
+        "voxpress.pipeline.youtube_ytdlp.fetch_transcript",
+        AsyncMock(side_effect=YouTubeTranscriptError("字幕限流 HTTP 429")),
+    )
+    monkeypatch.setattr(runner, "prepare_audio", AsyncMock(side_effect=YouTubeExtractError("音频不可用")))
+    with pytest.raises(YouTubeExtractError, match="字幕限流 HTTP 429。音频不可用"):
+        await runner.transcribe_inline(uuid4(), "test-owner")
 
 
 async def test_youtube_audio_fallback_archives_audio_without_shadowing_key_builder(

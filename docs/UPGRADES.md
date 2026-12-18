@@ -48,6 +48,7 @@ Things that need product or engineering decisions later.
 
 ## Records
 
+- [2026-12-18 YouTube 视频元数据、字幕与音频下载兼容性](./upgrades/2026-12-18-youtube-media.md)
 - [2026-12-18 YouTube 频道 ID 修复与来源归属校验](./upgrades/2026-12-18-youtube-channel-id.md)
 - [2026-12-18 抖音网页接入兼容性](./upgrades/2026-12-18-douyin-browser.md)
 - [2026-12-18 抖音 Cookie 验证与分步报错](./upgrades/2026-12-18-douyin-cookie-check.md)

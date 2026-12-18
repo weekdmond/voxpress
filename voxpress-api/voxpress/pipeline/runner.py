@@ -22,6 +22,11 @@ from voxpress.models import Article, Creator, SettingEntry, Task, Transcript, Tr
 from voxpress.pipeline.dashscope import DashScopeCorrector
 from voxpress.pipeline.protocols import Extractor, ExtractorResult, LLMBackend, Transcriber, TranscriptResult
 from voxpress.pipeline.stub import StubExtractor, StubLLM, StubTranscriber
+from voxpress.pipeline.youtube_ytdlp import (
+    UNKNOWN_YOUTUBE_PUBLISHED_AT,
+    YouTubeExtractError,
+    validate_youtube_audio,
+)
 from voxpress.runtime_settings import (
     load_prompt_runtime_settings,
     load_topic_taxonomy_runtime_settings,
@@ -258,7 +263,9 @@ class TaskRunner:
         if ctx.creator.platform == "youtube":
             from voxpress.pipeline.youtube_ytdlp import extract_audio as extract_youtube_audio
 
-            meta = await extract_youtube_audio(ctx.task.source_url)
+            meta = await extract_youtube_audio(ctx.video.source_url)
+            if meta.video_id != ctx.video.id:
+                raise YouTubeExtractError("YouTube 音频与任务视频不匹配。")
         else:
             extractor = await self._extractor_for_task(ctx.task)
             meta = await extractor.extract(ctx.task.source_url)
@@ -272,25 +279,31 @@ class TaskRunner:
         ctx = await self._load_video_context(task_id)
         if is_local(ctx.task.video_id, ctx.task.source_url):
             raise RuntimeError("本地文本不支持音频转写")
-        youtube_audio_fallback = False
+        fallback_reason = None
         if ctx.creator.platform == "youtube":
             from voxpress.pipeline.youtube_ytdlp import YouTubeTranscriptError, fetch_transcript
 
             try:
                 transcript = await fetch_transcript(ctx.video.source_url)
-            except YouTubeTranscriptError:
+            except YouTubeTranscriptError as exc:
                 if not app_settings.youtube_audio_enabled:
                     raise
                 logger.warning("youtube transcript fetch failed for %s; falling back to audio", ctx.video.id)
+                fallback_reason = str(exc)
                 transcript = None
             if transcript is not None:
                 return transcript
             if not app_settings.youtube_audio_enabled:
                 raise RuntimeError("YouTube 视频没有可用字幕；当前仅使用 YouTube 字幕转写，不会自动下载音频")
-            youtube_audio_fallback = True
-            await self._set_task_detail(task_id, lease_owner, "YouTube 未检测到可用字幕，切换音频下载与 ASR 转写")
+            fallback_reason = fallback_reason or "YouTube 未检测到可用字幕"
+            await self._set_task_detail(task_id, lease_owner, f"{fallback_reason}，切换音频下载与 ASR 转写")
 
-        audio_path = await self.prepare_audio(task_id, lease_owner)
+        try:
+            audio_path = await self.prepare_audio(task_id, lease_owner)
+        except YouTubeExtractError as exc:
+            if fallback_reason:
+                raise YouTubeExtractError(f"{fallback_reason}。{exc}") from None
+            raise
         stored_audio_object_key = ctx.video.audio_object_key
         if not stored_audio_object_key:
             async with session_scope() as s:
@@ -325,7 +338,7 @@ class TaskRunner:
                 language=language,
                 initial_prompt=initial_prompt,
             )
-            if youtube_audio_fallback:
+            if fallback_reason:
                 transcript.source = "youtube_audio_fallback"
             return transcript
         finally:
@@ -526,7 +539,9 @@ class TaskRunner:
 
         # The next stage gets its own directory. Only check availability here,
         # then download once when the transcriber actually needs audio.
-        local_audio = self._existing_audio(tenant_media_root(app_settings.audio_dir), video.id)
+        local_audio = await asyncio.to_thread(
+            self._existing_audio, tenant_media_root(app_settings.audio_dir), video.id
+        )
         if local_audio is not None:
             return self._meta_from_cached_video(video=video, creator=creator, audio_path=local_audio)
         if video.audio_object_key:
@@ -551,6 +566,14 @@ class TaskRunner:
 
     @staticmethod
     def _existing_audio(root: Path, video_id: str) -> Path | None:
+        if video_id.startswith("youtube:"):
+            # Older downloads could leave .part files or promote a non-audio file.
+            candidate = root / f"{video_id}.m4a"
+            try:
+                validate_youtube_audio(candidate)
+            except (YouTubeExtractError, OSError):
+                return None
+            return candidate
         for candidate in sorted(root.glob(f"{video_id}.*")):
             if candidate.is_file():
                 return candidate
@@ -713,14 +736,18 @@ class TaskRunner:
         if existing:
             existing.creator_id = creator_id
             existing.title = meta.title
-            existing.duration_sec = meta.duration_sec
-            existing.likes = meta.likes
-            existing.plays = meta.plays
-            existing.comments = meta.comments
+            # Partial YouTube results (including oEmbed) omit counts and publish time.
+            youtube = meta.platform == "youtube"
+            existing.duration_sec = meta.duration_sec or (existing.duration_sec if youtube else 0)
+            existing.likes = meta.likes or (existing.likes if youtube else 0)
+            existing.plays = meta.plays or (existing.plays if youtube else 0)
+            existing.comments = meta.comments or (existing.comments if youtube else 0)
             existing.shares = meta.shares
             existing.collects = meta.collects
-            existing.cover_url = meta.cover_url
-            existing.published_at = published_at
+            if meta.cover_url or not youtube:
+                existing.cover_url = meta.cover_url
+            if not youtube or published_at != UNKNOWN_YOUTUBE_PUBLISHED_AT:
+                existing.published_at = published_at
             existing.source_url = meta.source_url
             existing.updated_at = now
             if meta.media_object_key:

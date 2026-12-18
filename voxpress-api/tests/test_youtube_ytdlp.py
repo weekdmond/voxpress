@@ -259,7 +259,10 @@ def test_base_ytdlp_opts_includes_proxy_when_configured() -> None:
     assert "proxy" not in _base_ytdlp_opts("")
 
 
-def test_base_ytdlp_opts_enables_youtube_js_solver(monkeypatch) -> None:
+def test_base_ytdlp_opts_enables_youtube_js_solver(monkeypatch, tmp_path) -> None:
+    runtime = tmp_path / "deno"
+    monkeypatch.setattr("voxpress.pipeline.youtube_ytdlp._BUNDLED_DENO", runtime)
+
     def fake_which(name: str) -> str | None:
         return {
             "deno": None,
@@ -271,7 +274,10 @@ def test_base_ytdlp_opts_enables_youtube_js_solver(monkeypatch) -> None:
     opts = _base_ytdlp_opts(None)
 
     assert opts["js_runtimes"] == {"node": {"path": "/usr/bin/node"}}
-    assert opts["remote_components"] == ["ejs:github"]
+    assert "remote_components" not in opts and "extractor_args" not in opts
+    assert opts["cachedir"] is False
+    runtime.touch(mode=0o755)
+    assert _base_ytdlp_opts()["js_runtimes"] == {"deno": {"path": str(runtime)}}
 
 
 async def test_cookie_probe_uses_unprocessed_metadata(monkeypatch) -> None:
@@ -329,14 +335,14 @@ def test_fetch_transcript_reports_ytdlp_error_and_ignores_missing_formats(monkey
         def __exit__(self, *_args):
             return None
 
-        def extract_info(self, _url: str, *, download: bool):
-            assert download is True
+        def extract_info(self, _url: str, *, download: bool, process: bool):
+            assert not download and not process
             raise RuntimeError("Requested format is not available")
 
     monkeypatch.setitem(sys.modules, "yt_dlp", SimpleNamespace(YoutubeDL=FakeYoutubeDL))
     monkeypatch.setattr("voxpress.pipeline.youtube_ytdlp.settings.audio_dir", tmp_path)
 
-    with pytest.raises(YouTubeTranscriptError, match="Requested format is not available"):
+    with pytest.raises(YouTubeTranscriptError, match="没有可用的媒体格式"):
         _fetch_transcript_sync("https://www.youtube.com/watch?v=KJ-efTR7WxM", cookie_text="SID=one")
 
     assert captured_opts["ignore_no_formats_error"] is True

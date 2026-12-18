@@ -163,6 +163,7 @@ async def test_enrich_lightweight_youtube_videos_fills_metadata(monkeypatch) -> 
         return SimpleNamespace(
             id=item.id,
             external_id=item.external_id,
+            channel=channel,
             title="探测标题",
             duration_sec=734,
             plays=5400,

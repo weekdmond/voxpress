@@ -22,6 +22,7 @@ from voxpress.pipeline.youtube_ytdlp import (
     YouTubeVideoInfo,
     fetch_channel_videos,
     load_youtube_proxy_url,
+    merge_video_metadata,
     probe_video,
     resolve_channel,
 )
@@ -394,21 +395,7 @@ async def _enrich_lightweight_youtube_videos(
         except Exception:
             enriched.append(video)
             continue
-        enriched.append(
-            YouTubeVideoInfo(
-                id=probed.id or video.id,
-                external_id=probed.external_id or video.external_id,
-                title=probed.title or video.title,
-                duration_sec=probed.duration_sec or video.duration_sec,
-                plays=probed.plays or video.plays,
-                likes=probed.likes or video.likes,
-                comments=probed.comments or video.comments,
-                cover_url=probed.cover_url or video.cover_url,
-                source_url=probed.source_url or video.source_url,
-                published_at=video.published_at,
-                channel=video.channel,
-            )
-        )
+        enriched.append(merge_video_metadata(video, probed))
     return enriched
 
 
