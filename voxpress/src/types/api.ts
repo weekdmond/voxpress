@@ -383,7 +383,7 @@ export interface Settings {
     issue?: {
       stage: 'login' | 'profile' | 'posts' | 'detail' | 'media';
       reason: 'auth_required' | 'access_denied' | 'client_unrecognized' | 'rate_limited' | 'timeout' | 'network'
-        | 'browser_unavailable' | 'cookie_format' | 'verification_required' | 'login_unconfirmed'
+        | 'browser_unavailable' | 'browser_busy' | 'cookie_format' | 'verification_required' | 'login_unconfirmed'
         | 'no_sample' | 'unavailable' | 'incomplete' | 'unknown';
       http_status: number | null;
       message: string;

@@ -18,6 +18,7 @@ PROFILE = "/aweme/v1/web/user/profile/other/"
 POSTS = "/aweme/v1/web/aweme/post/"
 DETAIL = "/aweme/v1/web/aweme/detail/"
 MAX_OUTPUT = 24 * 1024 * 1024
+READER_READY = b"ready\n"
 
 
 def browser_cookies(raw: str) -> list[dict]:
@@ -328,6 +329,8 @@ async def browse(request: dict, *, isolated: bool = False) -> dict:
 if __name__ == "__main__":
     # Socket unit runs each connection in its own systemd sandbox without app access.
     try:
+        sys.stdout.buffer.write(READER_READY)
+        sys.stdout.buffer.flush()
         data = json.loads(sys.stdin.buffer.readline(1024 * 1024))
         output = json.dumps(asyncio.run(browse(data, isolated=True)), ensure_ascii=False).encode()
         if len(output) <= MAX_OUTPUT:

@@ -159,8 +159,17 @@ async def test_reader_requires_tenant_and_bounds_socket_failure(monkeypatch, tmp
     socket = Path("dy.sock")
     monkeypatch.setattr(settings, "douyin_browser_socket", socket)
     calls = []
+    connections = 0
 
     async def worker(reader, writer):
+        nonlocal connections
+        connections += 1
+        if connections == 1:
+            writer.close()
+            await writer.wait_closed()
+            return
+        writer.write(web.READER_READY)
+        await writer.drain()
         calls.append(json.loads(await reader.readline()))
         writer.write(
             json.dumps({"user": USER, "aweme_list": [work(1), work(2)], "has_more": False}).encode()
@@ -174,11 +183,45 @@ async def test_reader_requires_tenant_and_bounds_socket_failure(monkeypatch, tmp
         async with await asyncio.start_unix_server(worker, socket):
             page = await douyin_scraper.scrape_user_page("alice", cookie=COOKIE, max_videos=1)
             assert page.complete and page.has_more and page.videos[0].id == "2"
+            assert connections == 2
             assert calls == [dict(mode="user", target="alice", limit=1, cookie=COOKIE)]
         with pytest.raises(ScrapeError) as exc:
             await douyin_client.read_page("video", "2", COOKIE)
         assert exc.value.issue.reason == "browser_unavailable"
         assert COOKIE not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "ready,attempts,reason", [(False, 3, "browser_busy"), (True, 1, "browser_unavailable")]
+)
+async def test_socket_only_waits_before_sending_cookie(
+    monkeypatch, tmp_path, ready, attempts, reason
+):
+    monkeypatch.chdir(tmp_path)
+    socket = Path("dy.sock")
+    monkeypatch.setattr(settings, "douyin_browser_socket", socket)
+    monkeypatch.setattr(douyin_client, "_SLOT_DELAYS", (0, 0, 0))
+    requests = []
+
+    async def worker(reader, writer):
+        if ready:
+            writer.write(web.READER_READY)
+            await writer.drain()
+            requests.append(await reader.readline())
+        else:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(reader.read(1), 0.02)
+            requests.append(None)
+        writer.close()
+        await writer.wait_closed()
+
+    with tenant_scope(Tenant(uuid4(), "alice")):
+        async with await asyncio.start_unix_server(worker, socket):
+            with pytest.raises(ScrapeError) as exc:
+                await douyin_client.read_page("video", "2", COOKIE)
+            assert exc.value.issue.reason == reason
+    assert len(requests) == attempts
+    assert sum(bool(req) for req in requests) == int(ready)
 
 
 def mock_media(monkeypatch, responder):

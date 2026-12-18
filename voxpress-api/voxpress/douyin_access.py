@@ -27,6 +27,7 @@ class DouyinIssue(BaseModel):
         "access_denied",
         "client_unrecognized",
         "browser_unavailable",
+        "browser_busy",
         "cookie_format",
         "verification_required",
         "rate_limited",
@@ -52,6 +53,8 @@ class DouyinIssue(BaseModel):
             return "文件中没有适用于抖音网页的有效条目，请重新导出当前站点的 cookies.txt。"
         if self.reason == "browser_unavailable":
             return "服务器暂时无法启动抖音网页读取服务，请联系管理员检查浏览器配置。"
+        if self.reason == "browser_busy":
+            return "抖音网页读取服务正忙，请稍后重试，无需重新上传 Cookie。"
         if self.reason == "verification_required":
             return "抖音要求安全验证，请在抖音网页完成验证后再试。"
         if self.reason == "client_unrecognized":
