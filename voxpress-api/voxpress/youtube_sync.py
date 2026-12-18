@@ -6,15 +6,19 @@ from typing import Sequence
 from uuid import UUID
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from voxpress.auto_tasks import create_auto_tasks_for_videos
 from voxpress.config import settings
 from voxpress.db import session_scope
 from voxpress.models import Article, Creator, Task, Video
+from voxpress.pipeline.youtube_oembed import YouTubeOEmbedError, fetch_oembed_video
 from voxpress.pipeline.youtube_rss import fetch_channel_feed
+from voxpress.pipeline.youtube_url import channel_reference, is_channel_id, strip_youtube_video_pk
 from voxpress.pipeline.youtube_ytdlp import (
     YouTubeChannelInfo,
+    YouTubeExtractError,
     YouTubeVideoInfo,
     fetch_channel_videos,
     load_youtube_proxy_url,
@@ -24,6 +28,71 @@ from voxpress.pipeline.youtube_ytdlp import (
 from voxpress.task_store import emit_task_create
 
 logger = logging.getLogger(__name__)
+
+
+async def _stored_channel_id(value: str) -> str:
+    """Repair pre-existing YouTube URL/handle references without moving any history."""
+    if is_channel_id(value):
+        return value
+    ref = channel_reference(value)
+    if not ref:
+        raise YouTubeExtractError("保存的 YouTube 来源缺少有效频道 ID 或主页链接。")
+
+    async with session_scope() as s:
+        creator_id = await s.scalar(
+            select(Creator.id).where(Creator.platform == "youtube", Creator.external_id == value)
+        )
+        if creator_id is None:
+            raise YouTubeExtractError("YouTube 来源已变更，请重新刷新。")
+        video_id = await s.scalar(
+            select(Video.id)
+            .where(Video.creator_id == creator_id)
+            .order_by(Video.discovered_at.desc(), Video.id)
+            .limit(1)
+        )
+
+    channel_id = ref.external_id
+    if not channel_id:
+        # Handles can be reassigned. An existing video's current author must
+        # independently confirm the stored handle before we change its owner ID.
+        if not video_id or not video_id.startswith("youtube:"):
+            raise YouTubeExtractError("没有可核验频道归属的历史视频，已保留原来源。")
+        try:
+            author = await fetch_oembed_video(
+                f"https://www.youtube.com/watch?v={strip_youtube_video_pk(video_id)}",
+                proxy_url=await load_youtube_proxy_url(),
+            )
+        except YouTubeOEmbedError:
+            raise YouTubeExtractError("暂时无法核验历史视频的 YouTube 频道，已保留原来源。") from None
+        owner = channel_reference(author.author_url or "")
+        if not owner or author.video_id != video_id or owner.handle != ref.handle:
+            raise YouTubeExtractError("历史视频与 YouTube 频道归属不符，已保留原来源。")
+        channel_id = (await resolve_channel(ref.canonical_url)).channel_id
+    if not is_channel_id(channel_id):
+        raise YouTubeExtractError("未能解析 YouTube 频道 ID，已保留原来源。")
+
+    # Do not hold a row lock across provider calls or merge two existing creators.
+    conflict = "YouTube 频道已属于另一条来源，已保留原记录。"
+    async with session_scope() as s:
+        row = await s.get(Creator, creator_id, with_for_update=True)
+        if not row or row.platform != "youtube" or row.external_id not in (value, channel_id):
+            raise YouTubeExtractError("YouTube 来源已变更，请重新刷新。")
+        if row.external_id == channel_id:
+            return channel_id
+        if not ref.external_id and await s.scalar(
+            select(Video.creator_id).where(Video.id == video_id).with_for_update()
+        ) != creator_id:
+            raise YouTubeExtractError("历史视频归属已变更，已保留原来源。")
+        if await s.scalar(
+            select(Creator.id).where(Creator.platform == "youtube", Creator.external_id == channel_id)
+        ):
+            raise YouTubeExtractError(conflict)
+        row.external_id = channel_id
+        try:
+            await s.flush()
+        except IntegrityError:
+            raise YouTubeExtractError(conflict) from None
+    return channel_id
 
 
 async def sync_youtube_channel(
@@ -79,6 +148,7 @@ async def sync_youtube_channel_by_id(
     max_videos: int | None,
     prune_missing: bool = False,
 ) -> tuple[Creator, int, list[UUID]]:
+    channel_id = await _stored_channel_id(channel_id)
     return await sync_youtube_channel(
         f"https://www.youtube.com/channel/{channel_id}",
         max_videos=max_videos,
@@ -93,6 +163,7 @@ async def refresh_youtube_channel_by_id(
     prune_missing: bool = False,
 ) -> tuple[Creator, int, list[UUID]]:
     """Refresh a known YouTube source from RSS without re-parsing the channel page."""
+    channel_id = await _stored_channel_id(channel_id)
     try:
         rss_videos = await fetch_channel_feed(
             channel_id,
@@ -103,7 +174,7 @@ async def refresh_youtube_channel_by_id(
         logger.warning(
             "youtube rss refresh failed, falling back to yt-dlp: channel_id=%s error=%s",
             channel_id,
-            str(exc)[:200],
+            type(exc).__name__,
         )
         return await sync_youtube_channel_by_id(
             channel_id,
@@ -224,6 +295,8 @@ def _merge_rss_video_metadata(
 
 
 async def upsert_youtube_channel(s: AsyncSession, channel: YouTubeChannelInfo) -> Creator:
+    if not is_channel_id(channel.channel_id):
+        raise YouTubeExtractError("未能确认 YouTube 频道 ID，未保存来源。")
     now = datetime.now(tz=timezone.utc)
     existing = await s.scalar(
         select(Creator).where(

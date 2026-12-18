@@ -23,12 +23,14 @@ class YouTubeOEmbedVideo:
     source_url: str
 
 
-async def fetch_oembed_video(url: str, *, timeout: float = 10.0) -> YouTubeOEmbedVideo:
+async def fetch_oembed_video(
+    url: str, *, timeout: float = 10.0, proxy_url: str | None = None
+) -> YouTubeOEmbedVideo:
     info = resolve_youtube_url(url)
     if info.kind != "video" or not info.external_id:
         raise YouTubeOEmbedError("oEmbed 仅支持 YouTube 单条视频链接")
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, proxy=proxy_url) as client:
             r = await client.get(_OEMBED_URL, params={"url": info.canonical_url, "format": "json"})
             r.raise_for_status()
     except httpx.HTTPError as exc:

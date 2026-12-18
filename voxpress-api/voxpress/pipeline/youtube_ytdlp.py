@@ -7,7 +7,7 @@ import re
 import shutil
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -20,6 +20,8 @@ from voxpress.models import SettingEntry
 from voxpress.pipeline.protocols import Extractor, ExtractorResult, TranscriptResult
 from voxpress.pipeline.youtube_oembed import fetch_oembed_video
 from voxpress.pipeline.youtube_url import (
+    channel_reference,
+    is_channel_id,
     resolve_youtube_url,
     strip_youtube_video_pk,
     youtube_video_pk,
@@ -78,9 +80,12 @@ async def probe_video(url: str) -> YouTubeVideoInfo:
 
 
 async def resolve_channel(url: str) -> YouTubeChannelInfo:
+    ref = channel_reference(url)
+    if not ref:
+        raise YouTubeExtractError("无法识别 YouTube 频道，请检查频道主页链接。")
     cookie_text = await load_youtube_cookie_text()
     proxy_url = await load_youtube_proxy_url()
-    return await asyncio.to_thread(_resolve_channel_sync, url, cookie_text, proxy_url)
+    return await asyncio.to_thread(_resolve_channel_sync, ref.canonical_url, cookie_text, proxy_url)
 
 
 async def fetch_channel_videos(url: str, *, max_videos: int | None) -> tuple[YouTubeChannelInfo, list[YouTubeVideoInfo]]:
@@ -223,7 +228,7 @@ def _probe_video_sync(
                 if not allow_oembed_fallback:
                     raise YouTubeExtractError(f"YouTube 视频元数据读取失败:{str(exc)[:200]}") from exc
                 try:
-                    oembed = asyncio.run(fetch_oembed_video(url))
+                    oembed = asyncio.run(fetch_oembed_video(url, proxy_url=proxy_url))
                 except Exception:
                     raise YouTubeExtractError(f"YouTube 视频元数据读取失败:{str(exc)[:200]}") from exc
                 return YouTubeVideoInfo(
@@ -237,15 +242,38 @@ def _probe_video_sync(
                     cover_url=oembed.thumbnail_url,
                     source_url=oembed.source_url,
                     published_at=UNKNOWN_YOUTUBE_PUBLISHED_AT,
-                    channel=YouTubeChannelInfo(
-                        channel_id=oembed.author_url or oembed.author_name,
-                        handle=_derive_handle(oembed.author_url, oembed.author_name),
-                        name=oembed.author_name,
-                    ),
+                    channel=_video_channel(oembed.author_url, oembed.author_name, cookie_text, proxy_url),
                 )
     if not isinstance(info, dict):
         raise YouTubeExtractError("YouTube 返回空元数据")
-    return _video_from_info(info)
+    video = _video_from_info(info)
+    if is_channel_id(video.channel.channel_id) or not allow_oembed_fallback:
+        return video
+    channel = _video_channel(video.channel.channel_id, video.channel.name, cookie_text, proxy_url)
+    return replace(video, channel=channel)
+
+
+def _video_channel(
+    reference: str | None, name: str, cookie_text: str | None, proxy_url: str | None
+) -> YouTubeChannelInfo:
+    """oEmbed exposes an author URL. Only persist the stable channel ID."""
+    ref = channel_reference(reference or "")
+    if not ref:
+        raise YouTubeExtractError("视频没有可核验的 YouTube 频道，请导入频道主页。")
+    if ref.external_id:
+        return YouTubeChannelInfo(
+            channel_id=ref.external_id, handle=_derive_handle(reference, name), name=name
+        )
+    return _resolve_channel_sync(ref.canonical_url, cookie_text, proxy_url)
+
+
+def _checked_channel(channel: YouTubeChannelInfo, url: str) -> YouTubeChannelInfo:
+    ref = channel_reference(url)
+    if not ref or not is_channel_id(channel.channel_id):
+        raise YouTubeExtractError("未能解析 YouTube 频道 ID，请检查频道主页。")
+    if ref.external_id and ref.external_id != channel.channel_id:
+        raise YouTubeExtractError("YouTube 返回的频道与目标频道不匹配。")
+    return channel
 
 
 def _resolve_channel_sync(
@@ -271,7 +299,8 @@ def _resolve_channel_sync(
     if not isinstance(info, dict):
         raise YouTubeExtractError("YouTube 频道返回空元数据")
     channel = _channel_from_info(info)
-    return _merge_channel_about(channel, _scrape_channel_about_metadata(url, cookie_text, proxy_url))
+    channel = _merge_channel_about(channel, _scrape_channel_about_metadata(url, cookie_text, proxy_url))
+    return _checked_channel(channel, url)
 
 
 def _fetch_channel_videos_sync(
@@ -350,7 +379,7 @@ def _fetch_channel_videos_with_opts(
     videos = sorted(videos_by_id.values(), key=lambda item: item.published_at, reverse=True)
     if max_videos is not None:
         videos = videos[:max_videos]
-    return channel, videos
+    return _checked_channel(channel, url), videos
 
 
 def _fetch_transcript_sync(
@@ -657,20 +686,22 @@ def _parse_video_published_at_html(html: str) -> datetime | None:
 
 
 def _channel_from_info(info: dict[str, Any]) -> YouTubeChannelInfo:
-    channel_id = str(
-        info.get("channel_id")
-        or info.get("uploader_id")
-        or info.get("id")
-        or info.get("channel_url")
-        or ""
-    )
+    # A video ID and an uploader handle are not channel IDs. Prefer explicit
+    # provider IDs even when an earlier field contains only a handle.
+    refs = [
+        ref
+        for key in ("channel_id", "channel_url", "uploader_id", "uploader_url", "id")
+        if (ref := channel_reference(str(info.get(key) or "")))
+    ]
+    channel_id = next((ref.external_id for ref in refs if ref.external_id), None)
+    handle_ref = next((ref.handle for ref in refs if ref.handle), None)
     name = str(info.get("channel") or info.get("uploader") or info.get("title") or "YouTube")
     handle = _derive_handle(
-        str(info.get("uploader_url") or info.get("channel_url") or channel_id),
+        str(info.get("uploader_url") or handle_ref or info.get("channel_url") or channel_id or ""),
         str(info.get("channel") or info.get("uploader") or name),
     )
     return YouTubeChannelInfo(
-        channel_id=channel_id or handle.lstrip("@"),
+        channel_id=channel_id or handle_ref or "",
         handle=handle,
         name=name,
         bio=_clean_channel_description(info.get("description")),
@@ -682,6 +713,8 @@ def _channel_from_info(info: dict[str, Any]) -> YouTubeChannelInfo:
 
 
 def _merge_channel_about(channel: YouTubeChannelInfo, about: dict[str, str | None]) -> YouTubeChannelInfo:
+    if is_channel_id(channel.channel_id) and about.get("channel_id") not in (None, channel.channel_id):
+        return channel
     handle = about.get("handle") or channel.handle
     return YouTubeChannelInfo(
         channel_id=about.get("channel_id") or channel.channel_id,
@@ -726,7 +759,7 @@ def _scrape_channel_about_metadata(
         "bio": _parse_channel_about_description(html) or _parse_json_string_field(html, "description"),
         "region": _parse_json_string_field(html, "country"),
         "handle": _derive_handle(canonical_url, "") if canonical_url else None,
-        "channel_id": _parse_json_string_field(html, "channelId"),
+        "channel_id": _parse_json_string_field(html, "externalId"),
     }
 
 

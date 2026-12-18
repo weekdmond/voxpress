@@ -205,11 +205,12 @@ async def test_refresh_youtube_channel_falls_back_when_rss_fails(monkeypatch) ->
     monkeypatch.setattr("voxpress.youtube_sync.fetch_channel_feed", fake_fetch_channel_feed)
     monkeypatch.setattr("voxpress.youtube_sync.sync_youtube_channel_by_id", fake_sync_youtube_channel_by_id)
 
-    result = await refresh_youtube_channel_by_id("UC123", max_videos=5, prune_missing=False)
+    channel_id = "UC1234567890123456789012"
+    result = await refresh_youtube_channel_by_id(channel_id, max_videos=5, prune_missing=False)
 
     assert result is fallback_result
-    assert feed_calls == [("UC123", 5, "http://proxy.local:7890")]
-    assert fallback_calls == [("UC123", 5, False)]
+    assert feed_calls == [(channel_id, 5, "http://proxy.local:7890")]
+    assert fallback_calls == [(channel_id, 5, False)]
 
 
 def test_videos_requiring_metadata_probe_skips_rows_with_existing_metrics() -> None:

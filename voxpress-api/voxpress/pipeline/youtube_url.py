@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 Kind = Literal["video", "channel", "playlist"]
 
@@ -16,6 +16,7 @@ _YOUTUBE_HOSTS = {
     "youtu.be",
 }
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,}$")
+_CHANNEL_ID_RE = re.compile(r"UC[A-Za-z0-9_-]{22}")
 
 
 class UnknownYouTubeLink(RuntimeError):
@@ -28,6 +29,41 @@ class ResolvedYouTubeUrl:
     canonical_url: str
     external_id: str | None
     handle: str | None = None
+
+
+def is_channel_id(value: str) -> bool:
+    return bool(_CHANNEL_ID_RE.fullmatch(value))
+
+
+def channel_reference(value: str) -> ResolvedYouTubeUrl | None:
+    """Interpret a single stored or provider reference, never an arbitrary URL or display name."""
+    value = value.strip()
+    if is_channel_id(value):
+        path = f"channel/{value}"
+    elif value.startswith("@"):
+        path = value
+    else:
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return None
+        if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() not in (
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
+        ):
+            return None
+        path = parsed.path.strip("/")
+        path = re.sub(r"/(?:about|videos|streams|shorts|featured)$", "", path)
+    if path.startswith("channel/") and is_channel_id(path[8:]):
+        return ResolvedYouTubeUrl("channel", f"https://www.youtube.com/{path}", path[8:])
+    handle = unquote(path)
+    if re.fullmatch(r"@[\w.·-]+", handle):
+        return ResolvedYouTubeUrl(
+            "channel", f"https://www.youtube.com/{quote(handle, safe='@')}", None, handle
+        )
+    return None
 
 
 def extract_youtube_url(text: str) -> str | None:
@@ -79,26 +115,11 @@ def resolve_youtube_url(text: str) -> ResolvedYouTubeUrl:
         video_id = path.split("/", 2)[1]
         return _video(video_id)
 
-    if path.startswith("@"):
-        handle = path.split("/", 1)[0]
-        if len(handle) <= 1:
-            raise UnknownYouTubeLink(f"无法识别的 YouTube handle:{url}")
-        return ResolvedYouTubeUrl(
-            kind="channel",
-            canonical_url=f"https://www.youtube.com/{handle}",
-            external_id=None,
-            handle=handle,
-        )
-
-    if path.startswith("channel/"):
-        channel_id = path.split("/", 2)[1]
-        if not channel_id:
-            raise UnknownYouTubeLink(f"无法识别的 YouTube channel:{url}")
-        return ResolvedYouTubeUrl(
-            kind="channel",
-            canonical_url=f"https://www.youtube.com/channel/{channel_id}",
-            external_id=channel_id,
-        )
+    if path.startswith(("@", "channel/")):
+        channel = channel_reference(url)
+        if channel is None:
+            raise UnknownYouTubeLink("无法识别 YouTube 频道，请使用频道主页链接。")
+        return channel
 
     if path == "playlist":
         playlist_id = (qs.get("list") or [""])[0]

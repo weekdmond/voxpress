@@ -6,7 +6,7 @@ from xml.etree import ElementTree
 
 import httpx
 
-from voxpress.pipeline.youtube_url import youtube_video_pk
+from voxpress.pipeline.youtube_url import is_channel_id, youtube_video_pk
 
 _ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
 _RSS_USER_AGENT = (
@@ -35,6 +35,8 @@ async def fetch_channel_feed(
     max_videos: int | None = None,
     proxy_url: str | None = None,
 ) -> list[YouTubeRssVideo]:
+    if not is_channel_id(channel_id):
+        raise YouTubeRssError("YouTube 订阅源需要有效的频道 ID。")
     try:
         async with httpx.AsyncClient(
             timeout=timeout,
@@ -55,8 +57,14 @@ async def fetch_channel_feed(
     except ElementTree.ParseError as exc:
         raise YouTubeRssError("YouTube RSS 解析失败") from exc
 
+    # The feed-level ID may omit the UC prefix. Entry IDs include it.
+    owner = _text(root, "yt:channelId")
+    if owner and owner not in {channel_id, channel_id[2:]}:
+        raise YouTubeRssError("YouTube 订阅源与目标频道不匹配。")
     videos: list[YouTubeRssVideo] = []
     for entry in root.findall("atom:entry", _ATOM_NS):
+        if _text(entry, "yt:channelId") not in {None, channel_id}:
+            raise YouTubeRssError("YouTube 作品与目标频道不匹配。")
         video_id = _text(entry, "yt:videoId")
         if not video_id:
             continue

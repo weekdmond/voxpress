@@ -217,9 +217,9 @@ async def _resolve_youtube_link(
     if info.kind == "video":
         try:
             video_info = await probe_video(info.canonical_url)
+            creator = await upsert_youtube_channel(s, video_info.channel)
         except YouTubeExtractError as e:
             raise ScrapeFailed(str(e), detail={"stage": "youtube_video_probe"}) from e
-        creator = await upsert_youtube_channel(s, video_info.channel)
         await s.flush()
         await upsert_youtube_video(s, creator.id, video_info)
         if creator.processing_stopped_at is not None:
