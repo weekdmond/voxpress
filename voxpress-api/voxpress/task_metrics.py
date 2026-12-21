@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from voxpress.config import settings
+from voxpress.config import AUDIO_31, settings
 
 
 _reporter: ContextVar[Callable[[dict], Awaitable[None]] | None] = ContextVar(
@@ -38,8 +38,8 @@ ASR_PRICING_PER_SEC: dict[str, Decimal] = {
 }
 
 
-def _round_cost(value: Decimal) -> float:
-    return float(value.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+def _round_cost(value: Decimal, precision: str = "0.0001") -> float:
+    return float(value.quantize(Decimal(precision), rounding=ROUND_HALF_UP))
 
 
 def usage_bundle(
@@ -77,7 +77,7 @@ def merge_usage(*items: dict[str, Any] | None) -> dict[str, int | float]:
         input_tokens=total_input,
         output_tokens=total_output,
         total_tokens=total_tokens,
-        cost_cny=_round_cost(Decimal(str(cost))),
+        cost_cny=_round_cost(Decimal(str(cost)), "0.000000001"),
     )
 
 
@@ -109,7 +109,40 @@ def llm_usage_from_dashscope(model: str, usage: dict[str, Any] | None) -> dict[s
     )
 
 
-def asr_usage(model: str, *, duration_sec: int) -> dict[str, int | float]:
+# Yuan per million tokens. Keep a custom endpoint unpriced until its rates are known.
+_ASR_TOKEN_RATES = {
+    "cn-beijing": (Decimal("0.8"), Decimal("2.7")),
+    "ap-southeast-1": (Decimal("1.094"), Decimal("3.427")),
+}
+
+
+def asr_usage(
+    model: str, *, duration_sec: int, usage: dict | None = None, region: str | None = None
+) -> dict[str, int | float]:
+    raw = usage if isinstance(usage, dict) else {}
+
+    def count(name: str) -> int | None:
+        value = raw.get(name)
+        return value if type(value) is int and 0 <= value <= 2_147_483_647 else None
+
+    if model == AUDIO_31:
+        inp, out = count("input_tokens"), count("output_tokens")
+        rates = _ASR_TOKEN_RATES.get(region or "")
+        total = count("total_tokens")
+        valid = inp is not None and out is not None and (inp + out) > 0
+        if total is not None and total != (inp or 0) + (out or 0):
+            valid = False
+        cost = Decimal(0)
+        if valid and rates:
+            cost = (rates[0] * inp + rates[1] * out) / 1_000_000
+        return usage_bundle(
+            input_tokens=inp or 0,
+            output_tokens=out or 0,
+            total_tokens=total,
+            cost_pending=not valid or not rates,
+            cost_cny=_round_cost(cost, "0.000000001"),
+        )
+    duration_sec = count("seconds") or count("duration") or duration_sec
     rate = ASR_PRICING_PER_SEC.get(model)
     if rate is None or duration_sec <= 0:
         return usage_bundle(cost_pending=True)

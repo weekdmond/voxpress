@@ -46,7 +46,7 @@ const youtubeLabels = {
 function exportableSettings(s: SettingsT) {
   return {
     llm: { backend: s.llm.backend, model: s.llm.model, concurrency: s.llm.concurrency },
-    whisper: { model: s.whisper.model, language: s.whisper.language, enable_initial_prompt: s.whisper.enable_initial_prompt },
+    whisper: { model: s.whisper.model, language: s.whisper.language, enable_initial_prompt: s.whisper.enable_initial_prompt, diarization_enabled: s.whisper.diarization_enabled },
     corrector: { enabled: s.corrector.enabled, model: s.corrector.model, template: s.corrector.template },
     article: { generate_background_notes: s.article.generate_background_notes },
     prompt: { version: s.prompt.version, template: s.prompt.template, background_notes_template: s.prompt.background_notes_template },
@@ -225,6 +225,7 @@ export function SettingsPage() {
       : bucket === settings.oss.bucket ? '临时桶和归档桶需要分开。'
       : !settings.oss.asr_region ? '请先保存百炼北京或新加坡接口地址。' : null;
   const llmModelSuggestions = Array.from(new Set([settings.llm.model, ...(models?.llm ?? [])]));
+  const audio31 = settings.whisper.model === 'qwen-audio-3.1-asr-flash-filetrans';
   const whisperModelSuggestions = Array.from(new Set([settings.whisper.model, ...(models?.transcribe ?? [])]));
   const correctorModelSuggestions = Array.from(new Set([settings.corrector.model, ...(models?.corrector ?? [])]));
 
@@ -392,7 +393,7 @@ export function SettingsPage() {
           <div>
             <strong style={{ fontSize: 14 }}>Qwen ASR 转写</strong>
             <div style={{ color: 'var(--vp-ink-3)', fontSize: 11.5 }}>
-              Qwen3-ASR-Flash-Filetrans · 云端异步文件转写
+              {audio31 ? 'Audio 3.1 · 按输入和输出 Token 计费' : '云端异步文件转写'}
             </div>
           </div>
           <Chip variant={settings.dashscope.configured ? 'ok' : 'warn'}>
@@ -400,13 +401,15 @@ export function SettingsPage() {
           </Chip>
         </Row>
         <Divider />
-        <Field label="模型" help="前端只显示推荐 ASR 模型；真实可用性以运行时报错为准">
+        <Field label="模型" help="切换仅影响新提交的转写。已提交的任务继续使用原模型。">
           <Select
+            aria-label="转写模型"
             value={settings.whisper.model}
             onChange={(e) =>
               patch.mutate({
                 whisper: {
-                  model: e.target.value as SettingsT['whisper']['model'],
+                  model: e.target.value,
+                  diarization_enabled: false,
                 },
               })
             }
@@ -433,10 +436,11 @@ export function SettingsPage() {
             <option value="auto">自动识别</option>
           </Select>
         </Field>
-        <Field label="启用 initial_prompt" help="把视频标题和创作者名注入 ASR corpus，提升专名和主题词命中率">
+        <Field label="转写上下文" help="把博主术语、来源名和视频标题提供给语音模型。可在博主视频库编辑术语。">
           <label style={checkboxStyle}>
             <input
               type="checkbox"
+              aria-label="转写上下文"
               checked={settings.whisper.enable_initial_prompt}
               onChange={(e) =>
                 patch.mutate({
@@ -449,6 +453,22 @@ export function SettingsPage() {
             <span>{settings.whisper.enable_initial_prompt ? '已启用' : '已关闭'}</span>
           </label>
         </Field>
+        {audio31 && (
+          <Field label="说话人分离" help={settings.oss.asr_bucket
+            ? '适合访谈。仅将转写副本转为单声道，建议音频不超过 2 小时。'
+            : '请先保存独立的转写临时桶。'}>
+            <label style={checkboxStyle}>
+              <input
+                type="checkbox"
+                aria-label="说话人分离"
+                disabled={!settings.oss.asr_bucket || patch.isPending}
+                checked={settings.whisper.diarization_enabled}
+                onChange={(e) => patch.mutate({ whisper: { diarization_enabled: e.target.checked } })}
+              />
+              <span>{settings.whisper.diarization_enabled ? '已启用' : '已关闭'}</span>
+            </label>
+          </Field>
+        )}
         <Field
           label="转写临时桶"
           help={bucketError || (

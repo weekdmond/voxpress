@@ -35,6 +35,7 @@ export interface Health {
 }
 
 export interface Creator {
+  asr_terms?: string[];
   id: number;
   platform: Platform;
   external_id?: string;
@@ -197,6 +198,8 @@ export interface ArticleSource {
 }
 
 export interface TranscriptSegment {
+  speaker_id?: number | null;
+  words?: Array<{ text: string; start_ms: number; end_ms: number; punctuation: string }> | null;
   ts_sec: number | null;
   number?: number | null;
   cue?: string | null;
@@ -365,6 +368,7 @@ export interface Settings {
     model: string;
     language: 'zh' | 'auto';
     enable_initial_prompt: boolean;
+    diarization_enabled: boolean;
   };
   corrector: {
     enabled: boolean;

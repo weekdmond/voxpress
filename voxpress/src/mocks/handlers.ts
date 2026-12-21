@@ -103,6 +103,14 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
     return delay(c);
   }
 
+  const termsMatch = path.match(/^\/api\/creators\/(\d+)\/asr-terms$/);
+  if (method === 'PATCH' && termsMatch) {
+    const c = creators.find((c) => c.id === Number(termsMatch[1]));
+    if (!c) throw apiError('creator_not_found', '创作者不存在', 404);
+    c.asr_terms = (body as { asr_terms: string[] }).asr_terms;
+    return delay(c);
+  }
+
   if (method === 'POST' && path === '/api/creators/resolve') {
     const url = (body as { url?: string } | undefined)?.url ?? '';
     const c = creators[Math.abs(hashString(url)) % creators.length];

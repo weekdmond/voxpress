@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from voxpress.config import settings as config
+from voxpress.config import AUDIO_31, settings as config
 from voxpress.db import get_session
 from voxpress.douyin_access import DouyinIssue, ScrapeError
 from voxpress.errors import ApiError, CookieInvalid, CookieMissing, InvalidCookieFile
@@ -67,6 +67,7 @@ _RECOMMENDED_CORRECTOR_MODELS = (
     "qwen-plus",
 )
 _RECOMMENDED_ASR_MODELS = (
+    AUDIO_31,
     "qwen3-asr-flash-filetrans",
 )
 
@@ -127,6 +128,8 @@ async def patch_settings(
         merged[key] = {**merged[key], **value}
     merged = _normalize_settings_dict(merged)
     oss = merged["oss"]
+    if merged["whisper"]["diarization_enabled"] and not oss["asr_bucket"]:
+        raise ApiError("请先配置转写临时桶，清空前请先关闭说话人分离", status_code=400)
     if oss["asr_bucket"] and (
         {"bucket", "asr_bucket"}.intersection(updates.get("oss", {}))
         or "base_url" in updates.get("dashscope", {})
@@ -368,6 +371,8 @@ def _normalize_settings_dict(data: dict) -> dict:
     if whisper.get("language") not in {"zh", "auto"}:
         whisper["language"] = _DEFAULTS.whisper.language
     whisper["enable_initial_prompt"] = bool(whisper.get("enable_initial_prompt", True))
+    if whisper["model"] != AUDIO_31:
+        whisper["diarization_enabled"] = False
     normalized["whisper"] = whisper
 
     corrector = {**_DEFAULTS.corrector.model_dump(), **dict(normalized.get("corrector") or {})}

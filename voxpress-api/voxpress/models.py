@@ -41,6 +41,7 @@ class Creator(Base):
     external_id: Mapped[str] = mapped_column(Text, nullable=False)
     handle: Mapped[str] = mapped_column(Text, nullable=False)
     name: Mapped[str] = mapped_column(Text, nullable=False)
+    asr_terms: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
     bio: Mapped[str | None] = mapped_column(Text)
     region: Mapped[str | None] = mapped_column(Text)
     avatar_url: Mapped[str | None] = mapped_column(Text)
@@ -198,6 +199,7 @@ class Transcript(Base):
     )
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     segments: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    asr_timeline: Mapped[list[dict] | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     corrected_text: Mapped[str | None] = mapped_column(Text)
     corrections: Mapped[list[Any] | None] = mapped_column(JSONB)
     correction_status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
@@ -251,6 +253,7 @@ class Task(Base):
     rerun_of_task_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="SET NULL")
     )
+    asr_job: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     resume_from_stage: Mapped[str | None] = mapped_column(Text)
     stage: Mapped[str] = mapped_column(Text, nullable=False, default="download")
     status: Mapped[str] = mapped_column(Text, nullable=False, default="queued")
@@ -266,7 +269,7 @@ class Task(Base):
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cost_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
-    cost_cny: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False, default=0)
+    cost_cny: Mapped[float] = mapped_column(Numeric(17, 9), nullable=False, default=0)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     run_after: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=func.now(), server_default=func.now()
@@ -363,6 +366,7 @@ class TaskStageRun(Base):
         ForeignKey("tasks.id", ondelete="CASCADE"),
         nullable=False,
     )
+    asr_provider_id: Mapped[str | None] = mapped_column(Text)
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     stage: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="queued")
@@ -375,7 +379,7 @@ class TaskStageRun(Base):
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cost_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
-    cost_cny: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False, default=0)
+    cost_cny: Mapped[float] = mapped_column(Numeric(17, 9), nullable=False, default=0)
     detail: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(

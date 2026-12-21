@@ -560,7 +560,7 @@ async def get_article(article_id: UUID, s: AsyncSession = Depends(get_session)) 
 
     creator = await s.get(Creator, art.creator_id)
     video = await s.get(Video, art.video_id)
-    transcript = await s.get(Transcript, art.video_id)
+    transcript = await s.get(Transcript, art.video_id, options=[undefer(Transcript.asr_timeline)])
     latest_task_id = await s.scalar(
         select(Task.id)
         .where(or_(Task.article_id == art.id, Task.video_id == art.video_id))
@@ -616,7 +616,10 @@ async def get_article(article_id: UUID, s: AsyncSession = Depends(get_session)) 
         source=source,
         segments=(
             [TranscriptSegmentOut(**row) for row in local.segments]
-            if local else [TranscriptSegmentOut(ts_sec=seg.ts_sec, text=seg.text) for seg in art.segments]
+            if local
+            else [TranscriptSegmentOut(**row) for row in transcript.asr_timeline]
+            if transcript and transcript.asr_timeline
+            else [TranscriptSegmentOut(ts_sec=seg.ts_sec, text=seg.text) for seg in art.segments]
         ),
         raw_text=transcript.raw_text if transcript else None,
         corrected_text=transcript.corrected_text if transcript else None,

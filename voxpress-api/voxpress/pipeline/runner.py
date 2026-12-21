@@ -13,7 +13,7 @@ from uuid import UUID
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from voxpress.config import settings as app_settings
+from voxpress.config import AUDIO_31, settings as app_settings
 from voxpress.db import session_scope
 from voxpress.local_sources import is_local
 from voxpress.markdown import md_to_html, strip_background_notes_md, word_count_cn
@@ -146,15 +146,14 @@ class TaskRunner:
         if not archive_key:
             raise MediaStoreError("转写音频未归档，未提交百炼")
 
-        async def check_lease() -> None:
-            # A cross-region upload may outlast the lease or a user cancellation.
-            async with session_scope() as s:
-                await require_lease(s, task_id, lease_owner, "transcribe")
-
-        whisper_row = await self._load_settings_entry("whisper")
-        whisper_model = (whisper_row or {}).get("model", app_settings.dashscope_default_asr_model)
+        whisper = await self._load_settings_entry("whisper") or {}
         return DashScopeFileTranscriber(
-            model=whisper_model, archive_key=archive_key, before_submit=check_lease
+            task_id=task_id,
+            owner=lease_owner,
+            archive_key=archive_key,
+            model=whisper.get("model", app_settings.dashscope_default_asr_model),
+            duration_sec=await self.task_duration_sec(task_id),
+            diarization=whisper.get("diarization_enabled", False),
         )
 
     async def _llm_backend(self) -> LLMBackend:
@@ -291,6 +290,15 @@ class TaskRunner:
         ctx = await self._load_video_context(task_id)
         if is_local(ctx.task.video_id, ctx.task.source_url):
             raise RuntimeError("本地文本不支持音频转写")
+        if ctx.task.asr_job:
+            from voxpress.pipeline.dashscope import DashScopeFileTranscriber
+
+            job = ctx.task.asr_job
+            backend = DashScopeFileTranscriber(task_id=task_id, owner=lease_owner, model=job["model"])
+            result = await backend.resume(job)
+            if ctx.creator.platform == "youtube":
+                result.source = "youtube_audio_fallback"
+            return result
         fallback_reason = None
         if ctx.creator.platform == "youtube":
             from voxpress.pipeline.youtube_ytdlp import YouTubeTranscriptError, fetch_transcript
@@ -370,9 +378,21 @@ class TaskRunner:
         if not await self.enable_initial_prompt():
             return None
         ctx = await self._load_video_context(task_id)
-        parts = [ctx.video.title.strip(), ctx.creator.name.strip()]
-        prompt = "。".join(part for part in parts if part).strip()
-        return prompt[:200] or None
+        limit = 400 if await self.current_whisper_model() == AUDIO_31 else 200
+        if limit == 200 and not ctx.creator.asr_terms:
+            parts = [ctx.video.title.strip(), ctx.creator.name.strip()]
+            return "。".join(part for part in parts if part)[:limit] or None
+        terms = []
+        for term in ctx.creator.asr_terms or []:
+            if len("、".join([*terms, term])) > limit - 65:
+                break
+            terms.append(term)
+        parts = [
+            "、".join(terms),
+            ctx.creator.name.strip()[:48],
+            ctx.video.title.split("#", 1)[0].strip() or ctx.video.title.strip(),
+        ]
+        return "。".join(part for part in parts if part)[:limit] or None
 
     async def save_transcript_stage(
         self,
@@ -390,6 +410,8 @@ class TaskRunner:
             row = Transcript(video_id=task.video_id)
             s.add(row)
         row.raw_text = transcript.raw_text
+        row.asr_timeline = transcript.timeline
+        task.asr_job = None
         row.segments = [[ts, text] for ts, text in transcript.segments]
         row.initial_prompt_used = initial_prompt_used
         row.whisper_model = whisper_model

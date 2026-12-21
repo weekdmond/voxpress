@@ -7,9 +7,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from voxpress.db import get_session
-from voxpress.errors import CreatorNotFound
+from voxpress.errors import ApiError, CreatorNotFound
 from voxpress.models import Article, Creator, Task
-from voxpress.schemas import CreatorOut, CreatorStopIn, Page, Platform, ResolveCreatorIn
+from voxpress.schemas import CreatorOut, CreatorStopIn, CreatorTermsIn, Page, Platform, ResolveCreatorIn
 from voxpress.task_store import ACTIVE_STATUSES, cancel_task as cancel_task_record
 from voxpress.url_resolve import normalize_douyin_input
 
@@ -78,6 +78,18 @@ async def list_creators(
 @router.get("/{creator_id}", response_model=CreatorOut)
 async def get_creator(creator_id: int, s: AsyncSession = Depends(get_session)) -> CreatorOut:
     creator, count = await _load_creator_with_count(s, creator_id)
+    return CreatorOut.from_model(creator, article_count=count)
+
+
+@router.patch("/{creator_id}/asr-terms", response_model=CreatorOut)
+async def update_asr_terms(
+    creator_id: int, payload: CreatorTermsIn, s: AsyncSession = Depends(get_session)
+) -> CreatorOut:
+    creator, count = await _load_creator_with_count(s, creator_id)
+    if creator.platform == "local":
+        raise ApiError("本地文本无需语音转写", status_code=400)
+    creator.asr_terms = payload.asr_terms
+    await s.commit()
     return CreatorOut.from_model(creator, article_count=count)
 
 

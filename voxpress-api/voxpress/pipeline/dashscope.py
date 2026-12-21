@@ -4,27 +4,35 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 
-from voxpress.config import settings
-from voxpress.pipeline.asr_audio import prepare_asr_audio
+from voxpress.config import AUDIO_31, settings
+from voxpress.pipeline.asr_audio import (
+    AsrAudio,
+    discard_staged_audio,
+    prepare_asr_audio,
+    prepare_speaker_audio,
+)
 from voxpress.pipeline.corrector import (
     split_correction_chunks,
     validate_correction_result,
 )
-from voxpress.pipeline.protocols import LLMBackend, TranscriptResult, Transcriber
+from voxpress.pipeline.filetrans import request_body, result_url, sentence_detail
+from voxpress.pipeline.protocols import LLMBackend, Transcriber, TranscriptResult
 from voxpress.prompts import (
     DEFAULT_BACKGROUND_NOTES_TEMPLATE,
     DEFAULT_CORRECTOR_TEMPLATE,
     DEFAULT_ORGANIZER_TEMPLATE,
 )
-from voxpress.runtime_settings import load_dashscope_runtime_settings
-from voxpress.task_metrics import llm_usage_from_dashscope, merge_usage, report_usage
+from voxpress.runtime_settings import asr_oss_region, load_dashscope_runtime_settings
+from voxpress.task_metrics import asr_usage, llm_usage_from_dashscope, merge_usage, report_usage
+from voxpress.task_store import accept_asr_job, begin_asr_job, settle_asr_job
 from voxpress.topic_taxonomy import (
     clean_article_keywords,
     clean_keyword_tags,
@@ -347,17 +355,27 @@ class AsrJobFailed(DashScopeError):
         super().__init__(f"{reasons.get(code, '百炼转写失败')}（{label}）")
 
 
+class ResumeAsr(DashScopeError):
+    """The next attempt must query the existing job, never submit another one."""
+
+
 class DashScopeFileTranscriber(Transcriber):
     def __init__(
         self,
         *,
-        archive_key: str,
-        before_submit: Callable[[], Awaitable[None]],
-        model: str | None = None,
+        task_id: UUID,
+        owner: str,
+        model: str,
+        archive_key: str = "",
+        duration_sec: int = 0,
+        diarization: bool = False,
     ) -> None:
-        self.model = model or settings.dashscope_default_asr_model
+        self.task_id = task_id
+        self.owner = owner
+        self.model = model
         self.archive_key = archive_key
-        self.before_submit = before_submit
+        self.duration_sec = duration_sec
+        self.diarization = diarization and model == AUDIO_31
 
     async def _resolve_credentials(self) -> tuple[str, str]:
         runtime = await load_dashscope_runtime_settings()
@@ -373,121 +391,151 @@ class DashScopeFileTranscriber(Transcriber):
     ) -> TranscriptResult:
         if not audio_path.exists():
             raise DashScopeError("转写音频文件不存在")
-
-        api_key, api_base_url = await self._resolve_credentials()
-        audio = await prepare_asr_audio(audio_path, self.archive_key, api_base_url)
+        api_key, base = await self._resolve_credentials()
+        prepare = prepare_speaker_audio if self.diarization else prepare_asr_audio
+        audio = await prepare(audio_path, self.archive_key, base)
+        if initial_prompt:
+            initial_prompt = initial_prompt[: 400 if self.model == AUDIO_31 else 200]
+        body = request_body(self.model, audio.url, language, initial_prompt, self.diarization)
+        job = {
+            "model": self.model,
+            "language": language,
+            "duration": self.duration_sec,
+            "prompt": initial_prompt,
+            "endpoint": sha256(base.encode()).hexdigest(),
+        }
+        if audio.temporary:
+            bucket, key = audio.temporary
+            job.update(temp_bucket=bucket.bucket_name, temp_key=key)
         try:
-            await self.before_submit()
+            await begin_asr_job(self.task_id, self.owner, job)
         except (Exception, asyncio.CancelledError):
             await audio.discard()
             raise
-
-        # Once submitted, a timeout can still leave the provider reading the
-        # file. Only delete on confirmed completion, otherwise rely on OSS TTL.
-        task_id = await self._submit(
-            file_url=audio.url,
-            language=language,
-            initial_prompt=initial_prompt,
-            api_key=api_key,
-            api_base_url=api_base_url,
-        )
         try:
-            result_url = await self._wait_result_url(
-                task_id,
-                api_key=api_key,
-                api_base_url=api_base_url,
-            )
-        except AsrJobFailed:
-            await audio.discard()
-            raise
-        await audio.discard()
-        if not result_url:
-            raise DashScopeError("百炼转写已完成，但未返回结果链接，请核对百炼记录")
-        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
-            response = await client.get(result_url)
-            _raise_dashscope_http_error(response, prefix="下载 ASR 结果失败")
-            payload = response.json()
-        return _parse_asr_result(payload)
-
-    async def _submit(
-        self,
-        *,
-        file_url: str,
-        language: str,
-        initial_prompt: str | None,
-        api_key: str,
-        api_base_url: str,
-    ) -> str:
-        parameters: dict[str, Any] = {
-            "channel_id": [0],
-            "enable_itn": False,
-            "enable_words": False,
-        }
-        if language and language != "auto":
-            parameters["language"] = language
-        if initial_prompt:
-            parameters["corpus"] = {"text": initial_prompt[:200]}
-
-        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
-            response = await client.post(
-                f"{api_base_url}/services/audio/asr/transcription",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    "X-DashScope-Async": "enable",
-                },
-                json={
-                    "model": self.model,
-                    "input": {"file_url": file_url},
-                    "parameters": parameters,
-                },
-            )
-            if response.is_error:
-                raise DashScopeError(f"提交 ASR 任务失败: HTTP {response.status_code}")
-            payload = response.json()
-        task_id = str(((payload.get("output") or {}).get("task_id")) or "").strip()
-        if not task_id:
-            raise DashScopeError("ASR 提交后未返回任务编号，请核对百炼记录")
-        return task_id
-
-    async def _wait_result_url(
-        self,
-        task_id: str,
-        *,
-        api_key: str,
-        api_base_url: str,
-    ) -> str:
-        deadline = asyncio.get_running_loop().time() + settings.dashscope_asr_timeout_sec
-        last_status = "PENDING"
-        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
-            while True:
-                response = await client.get(
-                    f"{api_base_url}/tasks/{task_id}",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                        "X-DashScope-Async": "enable",
-                    },
+            async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
+                response = await client.post(
+                    f"{base}/services/audio/asr/transcription",
+                    headers={"Authorization": f"Bearer {api_key}", "X-DashScope-Async": "enable"},
+                    json=body,
                 )
-                if response.is_error:
-                    raise DashScopeError(f"查询 ASR 任务失败: HTTP {response.status_code}")
-                payload = response.json()
-                output = payload.get("output") or {}
-                if output.get("task_id") and output["task_id"] != task_id:
-                    raise DashScopeError("百炼返回的转写任务编号不匹配")
-                status = str(output.get("task_status") or "UNKNOWN")
-                last_status = status
-                if status == "SUCCEEDED":
-                    result = output.get("result") or {}
-                    return str(result.get("transcription_url") or "").strip()
-                if status in {"CANCELED", "CANCELLED"}:
-                    raise AsrJobFailed(status)
-                if status == "FAILED":
-                    code = str(output.get("code") or "").strip()
-                    raise AsrJobFailed(code)
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise DashScopeError(f"ASR 任务超时: {task_id} ({last_status})")
-                await asyncio.sleep(settings.dashscope_asr_poll_interval_sec)
+            if response.status_code in (400, 401, 403, 404, 413, 422, 429):
+                await settle_asr_job(self.task_id, self.owner, None, None)
+                await audio.discard()
+                raise DashScopeError(f"百炼拒绝转写请求，HTTP {response.status_code}")
+            if not response.is_success:
+                raise ValueError
+            provider_id = response.json()["output"]["task_id"]
+            if not isinstance(provider_id, str) or not re.fullmatch(r"[\w-]{1,128}", provider_id):
+                raise ValueError
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            raise DashScopeError(
+                "百炼提交结果不明，已停止重发，请核对百炼记录后再全链路重跑"
+            ) from None
+        await accept_asr_job(self.task_id, self.owner, provider_id)
+        job["id"] = provider_id
+        return await self._finish(job, base, api_key, audio)
+
+    async def resume(self, job: dict) -> TranscriptResult:
+        if not job.get("id"):
+            raise DashScopeError("百炼提交结果不明，已停止重发，请核对百炼记录后再全链路重跑")
+        api_key, base = await self._resolve_credentials()
+        if job["endpoint"] != sha256(base.encode()).hexdigest():
+            raise DashScopeError("百炼地址已变更，恢复原地址后可续查转写任务")
+        return await self._finish(job, base, api_key)
+
+    async def _finish(
+        self, job: dict, base: str, api_key: str, audio: AsrAudio | None = None
+    ) -> TranscriptResult:
+        provider_id = job["id"]
+        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
+            payload = await self._poll(client, provider_id, base, api_key)
+            # Only a confirmed terminal status allows input deletion. On cancellation
+            # or loss of the POST response the verified OSS lifecycle takes over.
+            if audio:
+                await audio.discard()
+            elif not job.get("settled"):
+                await discard_staged_audio(job, base)
+            output = payload["output"]
+            files = output.get("results")
+            current = job["model"] == AUDIO_31
+            if current:
+                item = files[0] if isinstance(files, list) and len(files) == 1 else None
+            else:
+                item = output.get("result")
+            item = item if isinstance(item, dict) else {}
+            status = output["task_status"]
+            child = item.get("subtask_status")
+            if status != "SUCCEEDED" or child in {"FAILED", "CANCELED", "CANCELLED"}:
+                code = str(item.get("code") or output.get("code") or "UNKNOWN")
+                if status in {"CANCELED", "CANCELLED"} or child in {"CANCELED", "CANCELLED"}:
+                    code = "CANCELED"
+                await settle_asr_job(self.task_id, self.owner, provider_id, None)
+                raise AsrJobFailed(code)
+            usage = asr_usage(
+                job["model"],
+                duration_sec=job["duration"],
+                usage=payload.get("usage"),
+                region=asr_oss_region(base),
+            )
+            await settle_asr_job(self.task_id, self.owner, provider_id, usage)
+            if current and child != "SUCCEEDED":
+                raise DashScopeError("百炼未返回唯一且成功的转写文件，请核对百炼记录")
+            try:
+                url = result_url(str(item.get("transcription_url") or ""))
+            except ValueError:
+                raise DashScopeError("百炼转写已完成，但未返回可信的 OSS 结果链接") from None
+            result = await self._read(client, url, "下载转写结果")
+        transcript = _parse_asr_result(result)
+        transcript.asr_model = job["model"]
+        transcript.asr_language = job["language"]
+        transcript.asr_prompt = job["prompt"]
+        return transcript
+
+    @staticmethod
+    async def _read(client: httpx.AsyncClient, url: str, label: str, **kwargs) -> dict:
+        try:
+            response = await client.get(url, **kwargs)
+            if response.status_code in (408, 429) or response.is_server_error:
+                raise ResumeAsr(f"{label}暂时失败，HTTP {response.status_code}")
+            if not response.is_success:
+                raise DashScopeError(
+                    f"{label}失败，HTTP {response.status_code}，请核对任务及链接有效期"
+                )
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError
+            return data
+        except (httpx.HTTPError, ValueError):
+            # Do not put signed download links into task.error or exception logs.
+            raise ResumeAsr(f"{label}中断，已保留原百炼任务") from None
+
+    async def _poll(
+        self, client: httpx.AsyncClient, provider_id: str, base: str, api_key: str
+    ) -> dict:
+        deadline = asyncio.get_running_loop().time() + settings.dashscope_asr_timeout_sec
+        while True:
+            payload = await self._read(
+                client,
+                f"{base}/tasks/{provider_id}",
+                "查询转写任务",
+                headers={"Authorization": f"Bearer {api_key}", "X-DashScope-Async": "enable"},
+            )
+            output = payload.get("output")
+            if not isinstance(output, dict):
+                raise DashScopeError("百炼查询缺少任务状态")
+            if (self.model == AUDIO_31 or output.get("task_id")) and output.get(
+                "task_id"
+            ) != provider_id:
+                raise DashScopeError("百炼返回的转写任务编号不匹配")
+            status = output.get("task_status")
+            if status in ("SUCCEEDED", "FAILED", "CANCELED", "CANCELLED"):
+                return payload
+            if status not in ("RUNNING", "PENDING"):
+                raise DashScopeError("百炼任务状态未知，请核对原任务是否已过期")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise ResumeAsr("查询转写任务超时，已保留原百炼任务")
+            await asyncio.sleep(settings.dashscope_asr_poll_interval_sec)
 
 
 def _loose_json(raw: str) -> dict[str, Any]:
@@ -806,6 +854,7 @@ def _parse_asr_result(payload: dict[str, Any]) -> TranscriptResult:
     raw_text = str(primary.get("text") or "").strip()
     sentences = primary.get("sentences") or []
     segments: list[tuple[int, str]] = []
+    timeline = []
     if isinstance(sentences, list):
         for item in sentences:
             if not isinstance(item, dict):
@@ -813,10 +862,13 @@ def _parse_asr_result(payload: dict[str, Any]) -> TranscriptResult:
             text = str(item.get("text") or "").strip()
             if not text:
                 continue
-            begin_ms = int(item.get("begin_time") or 0)
-            segments.append((max(0, begin_ms // 1000), text))
+            detail = sentence_detail(item, text)
+            timeline.append(detail)
+            segments.append((detail["ts_sec"], text))
     if not raw_text:
         raw_text = "\n".join(text for _ts, text in segments).strip()
     if raw_text and not segments:
         segments = [(0, raw_text)]
-    return TranscriptResult(segments=segments, raw_text=raw_text)
+    if not raw_text:
+        raise DashScopeError("百炼未识别到语音内容，请检查音频和语言")
+    return TranscriptResult(segments=segments, raw_text=raw_text, timeline=timeline or None)

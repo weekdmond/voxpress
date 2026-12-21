@@ -89,6 +89,7 @@ export function firstGrapheme(s: string): string {
 
 export function formatCost(amount?: number | null, pending = false, digits = 3): string {
   if (!amount && pending) return '待核';
+  if (amount && amount > 0 && amount < 10 ** -digits) digits = Math.min(9, 1 - Math.floor(Math.log10(amount)));
   return `¥${(amount ?? 0).toFixed(digits)}${pending ? ' + 待核' : ''}`;
 }
 

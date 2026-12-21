@@ -1114,3 +1114,16 @@
     flex-basis: 200px;
   }
 }
+
+.terms {
+  padding: 12px 16px;
+  background: var(--vp-panel);
+  border: 1px solid var(--vp-line);
+  border-radius: var(--vp-radius-md);
+  font-size: 13px;
+}
+.terms summary { cursor: pointer; font-weight: 600; }
+.terms p, .terms span[role="status"] { font-size: 12px; color: var(--vp-ink-2); }
+.terms > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.terms span[role="status"] { margin-right: auto; }
+.terms textarea[aria-invalid="true"] { border-color: var(--vp-danger); }

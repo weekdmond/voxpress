@@ -18,7 +18,7 @@ from voxpress.db import session_scope
 from voxpress.local_sources import is_local, local_stage
 from voxpress.models import Creator, SettingEntry, TaskArtifact
 from voxpress.pipeline import runner
-from voxpress.pipeline.dashscope import AsrJobFailed
+from voxpress.pipeline.dashscope import AsrJobFailed, ResumeAsr
 from voxpress.task_store import (
     cancel_task as cancel_task_record,
     claim_next_task,
@@ -167,10 +167,15 @@ async def _process_transcribe(task_id: UUID, lease_owner: str, hb: LeaseHeartbea
         raise LeaseLost(f"task {task_id} lost lease while transcribing")
     if transcript.source == "youtube_subtitle":
         provider, model = "youtube", "youtube_subtitle"
+    elif transcript.asr_model:
+        # The original submission already owns the provider usage checkpoint.
+        model, language = transcript.asr_model, transcript.asr_language
     elif provider == "dashscope":
         usage = asr_usage(model, duration_sec=await runner.task_duration_sec(task_id))
         await record_usage(task_id, lease_owner, "transcribe", usage)
-    prompt = None if provider == "youtube" else await runner.build_initial_prompt(task_id)
+    prompt = transcript.asr_prompt
+    if provider != "youtube" and not transcript.asr_model:
+        prompt = await runner.build_initial_prompt(task_id)
     correct = await runner.auto_correct_enabled()
     detail = _transcribe_done_detail(transcript)
     async with stage_result(
@@ -331,7 +336,9 @@ async def _run_claimed_task(stage: str, task_id: UUID, lease_owner: str) -> None
         retryable = (
             stage == "download" and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
         ) or (
-            stage == "transcribe" and isinstance(exc, AsrJobFailed) and exc.retryable
+            stage == "transcribe" and (
+                isinstance(exc, ResumeAsr) or isinstance(exc, AsrJobFailed) and exc.retryable
+            )
         )
         await mark_task_failed(
             task_id, lease_owner=lease_owner, error=str(exc), retryable=retryable
@@ -461,6 +468,8 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s"
     )
+    # HTTPX logs the complete URL, including temporary OSS signatures, at INFO.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     asyncio.run(run_worker())
 
 

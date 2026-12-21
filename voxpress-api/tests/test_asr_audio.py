@@ -39,6 +39,7 @@ def storage(monkeypatch):
         versioning="",
         expiry="Enabled",
         prefix="tenants/",
+        expected=AUDIO,
         size=len(AUDIO),
         etag="uploaded",
         uploads=[],
@@ -66,7 +67,7 @@ def storage(monkeypatch):
             </Rule></LifecycleConfiguration>""".encode()
         elif req.method == "PUT":
             assert req.headers["x-oss-forbid-overwrite"] == "true"
-            assert req.data.read() == AUDIO
+            assert req.data.read() == state.expected
             state.uploads.append(unquote(url.path))
         elif req.method == "HEAD":
             headers.update({"content-length": str(state.size), "etag": state.etag})
@@ -193,7 +194,7 @@ def mock_dashscope(monkeypatch, outcomes):
             assert req.url.path == "/api/v1/services/audio/asr/transcription"
             submissions.append(json.loads(req.content)["input"]["file_url"])
             return httpx.Response(200, json={"output": {"task_id": str(len(submissions))}})
-        if req.url.host == "result.invalid":
+        if req.url.host == "fixture.oss-cn-beijing.aliyuncs.com":
             return httpx.Response(200, json={"transcripts": [{"text": "识别完成"}]})
         assert req.url.path == f"/api/v1/tasks/{len(submissions)}"
         outcome = outcomes.pop(0)
@@ -202,7 +203,7 @@ def mock_dashscope(monkeypatch, outcomes):
         if outcome == "success":
             outcome = {
                 "task_status": "SUCCEEDED",
-                "result": {"transcription_url": "https://result.invalid/"},
+                "result": {"transcription_url": "https://fixture.oss-cn-beijing.aliyuncs.com/"},
             }
         return httpx.Response(200, json={"output": outcome})
 
@@ -319,7 +320,15 @@ async def test_unrelated_or_unconfirmed_failure_is_not_replayed(
         await worker._run_with_origin("transcribe", claim)
         async with session_scope() as s:
             task = await s.get(Task, tid)
-            assert task.status == "failed" and len(submissions) == 1, task.error
+            # Poll timeouts can now resume by ID, but must never submit a second job.
+            transient = (
+                isinstance(outcome, httpx.ReadTimeout) or outcome.get("task_status") == "RUNNING"
+            )
+            assert task.status == ("queued" if transient else "failed") and len(submissions) == 1, (
+                task.error
+            )
+            if transient:
+                assert task.asr_job["id"] == "1"
         assert bool(storage.deletes) is clean
 
 
@@ -357,3 +366,348 @@ async def test_cleanup_failure_does_not_repeat_success(
             assert (await s.get(Task, staged_task[0])).stage in ("correct", "organize")
         assert len(submissions) == 1
         assert "清理失败" in caplog.text and "do-not-log-secret" not in caplog.text
+
+
+MODEL = "qwen-audio-3.1-asr-flash-filetrans"
+RESULT = "http://fixture.oss-cn-beijing.aliyuncs.com/result?signature=private"
+USAGE = {"input_tokens": 714, "output_tokens": 199, "total_tokens": 913, "duration": 57}
+SUCCESS = {
+    "task_status": "SUCCEEDED",
+    "results": [{"subtask_status": "SUCCEEDED", "transcription_url": RESULT}],
+}
+
+
+@pytest.fixture
+async def modern(accounts, staged_task, monkeypatch):
+    client = accounts["a"]
+    assert MODEL in (await client.get("/api/models")).json()["transcribe"]
+    response = await client.patch("/api/settings", json={"whisper": {"model": MODEL}})
+    assert response.json()["whisper"]["model"] == MODEL
+    state = SimpleNamespace(
+        posts=[], polls=[], reads=0, fail_post=False, fail_read=False, usage=USAGE
+    )
+    original = httpx.AsyncClient
+
+    def respond(req):
+        if req.method == "POST":
+            assert req.headers["X-DashScope-Async"] == "enable"
+            state.posts.append(json.loads(req.content))
+            if state.fail_post:
+                raise httpx.ReadTimeout("submission unknown")
+            return httpx.Response(200, json={"output": {"task_id": "known-id"}})
+        if req.url.host == "fixture.oss-cn-beijing.aliyuncs.com":
+            assert req.url.scheme == "https" and "authorization" not in req.headers
+            assert req.url.query == b"signature=private"
+            state.reads += 1
+            if state.fail_read:
+                return httpx.Response(502)
+            sentence = {
+                "text": "星链。",
+                "begin_time": 1876,
+                "end_time": 2421,
+                "speaker_id": 0,
+                "words": [
+                    {"begin_time": 1876, "end_time": 2312, "text": "星链", "punctuation": "。"}
+                ],
+            }
+            return httpx.Response(200, json={"transcripts": [{"sentences": [sentence]}]})
+        assert req.url.path == "/api/v1/tasks/known-id"
+        outcome = state.polls.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return httpx.Response(
+            200, json={"output": {"task_id": "known-id", **outcome}, "usage": state.usage}
+        )
+
+    monkeypatch.setattr(
+        dashscope.httpx,
+        "AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
+    )
+    return state
+
+
+async def claim_and_run():
+    claim = await task_store.claim_next_task("transcribe", worker_name="worker")
+    assert claim
+    await worker._run_with_origin("transcribe", claim)
+    async with session_scope() as s:
+        return await s.get(Task, claim.id)
+
+
+async def allow_retry(task):
+    async with session_scope() as s:
+        (await s.get(Task, task.id)).run_after = task.started_at
+
+
+async def test_audio_31_context_timeline_and_tenant_isolation(accounts, modern, storage):
+    client = accounts["a"]
+    path = "/api/creators/1/asr-terms"
+    for terms in ([" "], ["x" * 61], ["a"] * 41, [str(i) * 60 for i in range(5)]):
+        assert (await client.patch(path, json={"asr_terms": terms})).status_code == 422
+    saved = await client.patch(path, json={"asr_terms": ["Planet   Labs", "planet labs", "星链"]})
+    assert saved.json()["asr_terms"] == ["Planet Labs", "星链"]
+    assert not (await accounts["b"].get("/api/creators/1")).json()["asr_terms"]
+    modern.polls.append(SUCCESS)
+    with tenant_scope(accounts["alice"]):
+        task = await claim_and_run()
+        assert task.stage == "correct", task.error
+        assert task.asr_job is None and task.total_tokens == 913
+        assert not task.cost_pending and float(task.cost_cny) == 0.0011085
+    (body,) = modern.posts
+    assert body["model"] == MODEL and "file_url" not in body["input"]
+    assert len(body["input"]["file_urls"]) == 1
+    assert body["parameters"] == {"channel_id": [0], "language_hints": ["zh"]}
+    prompt = body["input"]["context"][0]["content"][0]
+    assert prompt == {"type": "input_text", "text": "Planet Labs、星链。alice。alice private video"}
+    article = (await client.get(f"/api/articles/{accounts['ids']['alice'][0]}")).json()
+    assert article["initial_prompt_used"] == prompt["text"]
+    (segment,) = article["segments"]
+    assert segment["speaker_id"] == 0 and segment["ts_sec"] == 1
+    assert (segment["start_ms"], segment["end_ms"]) == (1876, 2421)
+    assert segment["words"] == [
+        {"text": "星链", "start_ms": 1876, "end_ms": 2312, "punctuation": "。"}
+    ]
+    assert storage.uploads == storage.deletes
+
+
+async def test_resume_poll_then_download_once_even_if_model_changes(accounts, modern, storage):
+    modern.polls.extend([httpx.ReadTimeout("lost"), SUCCESS, SUCCESS])
+    with tenant_scope(accounts["alice"]):
+        task = await claim_and_run()
+        assert task.status == "queued" and task.asr_job["id"] == "known-id"
+        assert task.cost_pending and "private" not in str(task.asr_job.get("temp_key"))
+        assert not storage.deletes
+        await allow_retry(task)
+        await accounts["a"].patch(
+            "/api/settings",
+            json={
+                "whisper": {
+                    "model": "qwen3-asr-flash-filetrans",
+                    "enable_initial_prompt": False,
+                    "language": "auto",
+                }
+            },
+        )
+        modern.fail_read = True
+        task = await claim_and_run()
+        assert task.status == "queued" and task.asr_job["settled"]
+        assert task.total_tokens == 913 and not task.cost_pending
+        assert "signature" not in str(task.asr_job) and "signature" not in task.detail
+        await allow_retry(task)
+        modern.fail_read = False
+        task = await claim_and_run()
+        assert task.stage == "correct" and not task.cost_pending
+        assert float(task.cost_cny) == 0.0011085 and task.total_tokens == 913
+        assert len(modern.posts) == len(storage.uploads) == len(storage.deletes) == 1
+        async with session_scope() as s:
+            from voxpress.models import Transcript
+
+            transcript = await s.get(Transcript, task.video_id)
+            assert transcript.whisper_model == MODEL and transcript.whisper_language == "zh"
+            assert transcript.initial_prompt_used == "alice。alice private video"
+            runs = list(
+                await s.scalars(
+                    select(TaskStageRun)
+                    .where(TaskStageRun.task_id == task.id)
+                    .order_by(TaskStageRun.attempt)
+                )
+            )
+            assert [run.total_tokens for run in runs] == [913, 0, 0]
+            assert [run.asr_provider_id for run in runs] == ["known-id", None, None]
+            assert all(run.model == MODEL for run in runs)
+        detail = await task_store.build_task_detail_payload(task.id)
+        assert "known-id" not in str(detail) and "temp_key" not in str(detail)
+
+
+async def test_resume_after_worker_crash_uses_existing_job(accounts, modern, storage, monkeypatch):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    modern.polls.extend([asyncio.CancelledError(), SUCCESS])
+    with tenant_scope(accounts["alice"]):
+        with pytest.raises(asyncio.CancelledError):
+            await claim_and_run()
+        async with session_scope() as s:
+            task = await s.get(Task, accounts["ids"]["alice"][1])
+            assert task.asr_job["id"] == "known-id"
+            task.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        monkeypatch.setattr(worker.runner, "prepare_audio", AsyncMock(side_effect=AssertionError))
+        task = await claim_and_run()
+        assert task.stage == "correct" and task.total_tokens == 913 and not task.cost_pending
+        assert len(modern.posts) == 1 and storage.uploads == storage.deletes
+
+
+async def test_explicit_resume_transfers_once(accounts, modern, storage, monkeypatch):
+    monkeypatch.setattr(settings, "task_max_stage_attempts", 1)
+    client = accounts["a"]
+    modern.polls.extend([httpx.ConnectTimeout("lost"), SUCCESS])
+    with tenant_scope(accounts["alice"]):
+        old = await claim_and_run()
+        assert old.status == "failed" and old.cost_pending
+        data = {"task_ids": [str(old.id)], "mode": "resume"}
+        result = await client.post("/api/tasks/rerun", json=data)
+        assert result.json()["processed"] == 1
+        assert (await client.post("/api/tasks/rerun", json=data)).json()["processed"] == 0
+        new = await claim_and_run()
+        assert new.stage == "correct" and new.total_tokens == 0 and new.id != old.id
+        async with session_scope() as s:
+            old = await s.get(Task, old.id)
+            assert old.total_tokens == 913 and not old.cost_pending
+        assert len(modern.posts) == 1 and storage.deletes == storage.uploads
+
+
+async def test_post_timeout_blocks_resume(accounts, modern, storage):
+    modern.fail_post = True
+    with tenant_scope(accounts["alice"]):
+        task = await claim_and_run()
+        assert task.status == "failed" and task.cost_pending and "停止重发" in task.error
+        assert not (await task_store.available_rerun_modes(task.id))["resume"]
+        data = {"task_ids": [str(task.id)], "mode": "resume"}
+        assert (await accounts["a"].post("/api/tasks/rerun", json=data)).json()["processed"] == 0
+    assert len(modern.posts) == 1 and not storage.deletes
+
+
+@pytest.mark.parametrize(
+    "files,retry",
+    [
+        ([], False),
+        ([{"transcription_url": RESULT}], False),
+        ([{"subtask_status": "FAILED", "code": "FILE_DOWNLOAD_FAILED"}], True),
+        ([{"subtask_status": "SUCCEEDED", "transcription_url": "https://127.0.0.1/"}], False),
+        (SUCCESS["results"] * 2, False),
+    ],
+)
+async def test_audio_31_validates_subtask_before_downloading(
+    accounts, modern, storage, files, retry
+):
+    modern.polls.append({"task_status": "SUCCEEDED", "results": files})
+    with tenant_scope(accounts["alice"]):
+        task = await claim_and_run()
+        assert task.status == ("queued" if retry else "failed")
+        assert not modern.reads and storage.deletes == storage.uploads
+        if retry:
+            assert task.asr_job is None
+            await allow_retry(task)
+            modern.polls.append(SUCCESS)
+            task = await claim_and_run()
+            assert task.stage == "correct" and task.total_tokens == 913
+            assert len(modern.posts) == 2 and not task.cost_pending
+
+
+async def test_diarization_converts_only_private_copy(accounts, modern, storage, monkeypatch):
+    import wave
+
+    client = accounts["a"]
+    options = {
+        "whisper": {"diarization_enabled": True, "language": "auto", "enable_initial_prompt": False}
+    }
+    saved = await client.patch("/api/settings", json=options)
+    assert saved.json()["whisper"]["diarization_enabled"]
+    clear = await client.patch("/api/settings", json={"oss": {"asr_bucket": ""}})
+    assert clear.status_code == 400
+    original = asr_audio.prepare_asr_audio
+    copies = []
+
+    async def stereo(self, object_key, *, path):
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(2)
+            out.setsampwidth(2)
+            out.setframerate(44100)
+            out.writeframes(b"\x10\x00\x20\x00" * 4410)
+        return path
+
+    async def inspect(path, *args):
+        with wave.open(str(path), "rb") as audio:
+            assert audio.getnchannels() == 1 and audio.getframerate() == 16000
+            assert audio.getnframes() == 1600
+        copies.append(path)
+        monkeypatch.setattr(storage, "size", path.stat().st_size)
+        storage.expected = path.read_bytes()
+        return await original(path, *args)
+
+    monkeypatch.setattr(OssMediaStore, "download_file", stereo)
+    monkeypatch.setattr(asr_audio, "prepare_asr_audio", inspect)
+    modern.polls.append(SUCCESS)
+    with tenant_scope(accounts["alice"]):
+        task = await claim_and_run()
+        assert task.stage == "correct", task.error
+        assert len(copies) == 1 and not copies[0].exists()
+        assert storage.uploads == storage.deletes
+        assert modern.posts[0]["parameters"] == {"channel_id": [0], "diarization_enabled": True}
+        assert "context" not in modern.posts[0]["input"]
+        assert storage.uploads[0].endswith(".wav")
+
+
+async def test_asr_31_cannot_enable_diarization_without_staging(accounts):
+    response = await accounts["a"].patch(
+        "/api/settings", json={"whisper": {"model": MODEL, "diarization_enabled": True}}
+    )
+    assert response.status_code == 400
+
+
+def test_filetrans_request_formats_and_link_safety():
+    from voxpress.pipeline.filetrans import request_body, result_url
+
+    assert request_body("legacy", "archive", "zh", "x" * 201, False) == {
+        "model": "legacy",
+        "input": {"file_url": "archive"},
+        "parameters": {
+            "language": "zh",
+            "channel_id": [0],
+            "enable_words": False,
+            "enable_itn": False,
+            "corpus": {"text": "x" * 200},
+        },
+    }
+    current = request_body(MODEL, "archive", "auto", None, False)
+    assert current["parameters"] == {"channel_id": [0]}
+    assert current["input"] == {"file_urls": ["archive"]}
+    for link in (
+        "http://127.0.0.1",
+        "https://test.oss-cn-beijing.aliyuncs.com.fake.net/",
+        "https://user@fixture.oss-cn-beijing.aliyuncs.com",
+        "file:///result",
+    ):
+        with pytest.raises(ValueError):
+            result_url(link)
+
+
+async def test_token_usage_missing_marks_pending_without_estimate(accounts, modern, storage):
+    modern.usage = {"duration": 57}
+    modern.polls.append(SUCCESS)
+    with tenant_scope(accounts["alice"]):
+        task = await claim_and_run()
+        assert task.stage == "correct" and task.cost_pending and not task.cost_cny
+        assert len(modern.posts) == 1
+        async with session_scope() as s:
+            run = await s.scalar(select(TaskStageRun).where(TaskStageRun.task_id == task.id))
+            assert run.cost_pending and run.asr_provider_id == "known-id"
+
+
+async def test_resume_uses_original_region_only(accounts, modern, storage):
+    modern.polls.append(httpx.ReadTimeout("lost"))
+    with tenant_scope(accounts["alice"]):
+        task = await claim_and_run()
+        await allow_retry(task)
+        response = await accounts["a"].patch(
+            "/api/settings",
+            json={
+                "dashscope": {"base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"}
+            },
+        )
+        assert response.status_code == 200
+        task = await claim_and_run()
+        assert task.status == "failed" and "地址已变更" in task.error
+        assert task.asr_job["id"] == "known-id" and len(modern.posts) == 1
+        assert not storage.deletes
+
+
+async def test_resumed_cleanup_refuses_foreign_temporary_keys(audio, storage):
+    with tenant_scope(Tenant(uuid4(), "alice")):
+        job = {"temp_key": object_key_prefix() + "asr-temp/one.wav", "temp_bucket": "asr-staging"}
+    with tenant_scope(Tenant(uuid4(), "bob")):
+        await asr_audio.discard_staged_audio(job, BEIJING)
+        job["temp_key"] = object_key_prefix() + "youtube/audio/archive.wav"
+        await asr_audio.discard_staged_audio(job, BEIJING)
+    assert not storage.deletes

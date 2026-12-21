@@ -20,7 +20,10 @@ interface DrawerProps {
 
 function locationLabel(segment: TranscriptSegment) {
   if (segment.start_ms != null && segment.end_ms != null) {
-    return `#${segment.cue ?? segment.number} · ${formatCueTime(segment.start_ms)} – ${formatCueTime(segment.end_ms)}`;
+    const source = segment.speaker_id != null
+      ? `说话人 ${segment.speaker_id + 1} · `
+      : segment.number != null ? `#${segment.cue ?? segment.number} · ` : '';
+    return `${source}${formatCueTime(segment.start_ms)} – ${formatCueTime(segment.end_ms)}`;
   }
   if (segment.char_start != null) {
     return `第 ${segment.number} 段 · 第 ${segment.char_start + 1}–${segment.char_end} 字符`;
@@ -41,6 +44,21 @@ function correctionChip(status: CorrectionStatus) {
     default:
       return null;
   }
+}
+
+function WordTimes({ words }: { words: NonNullable<TranscriptSegment['words']> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className={s.wordList} onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary>逐词时间 · {words.length}</summary>
+      {open && words.map((word, i) => (
+        <div key={i}>
+          <span className={s.ts}>{formatCueTime(word.start_ms)} – {formatCueTime(word.end_ms)}</span>
+          {' '}{word.text}{word.punctuation}
+        </div>
+      ))}
+    </details>
+  );
 }
 
 export function Drawer({
@@ -120,9 +138,10 @@ export function Drawer({
       <div className={s.drawerBody}>
         {mode === 'raw' ? (
           segments.map((seg, i) => (
-            <div key={`${seg.ts_sec}-${i}`} className={seg.number ? s.localSeg : s.seg}>
+            <div key={`${seg.ts_sec}-${i}`} className={seg.number || seg.start_ms != null ? s.localSeg : s.seg}>
               <span className={s.ts}>{locationLabel(seg)}</span>
               <span>{seg.text}</span>
+              {seg.words?.length ? <WordTimes words={seg.words} /> : null}
             </div>
           ))
         ) : correctedParagraphs.length ? (

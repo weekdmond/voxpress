@@ -4,7 +4,7 @@ import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Page, PageHead } from '@/layouts/AppShell';
 import { useCrossPageSelection } from '@/hooks/useCrossPageSelection';
-import { Avatar, ConfirmDialog, Icon, Select } from '@/components/primitives';
+import { Avatar, Button, ConfirmDialog, Icon, Select, Textarea } from '@/components/primitives';
 import { api } from '@/lib/api';
 import { formatCount, formatDate, formatDateTime, formatDuration } from '@/lib/format';
 import { mediaCandidates } from '@/lib/media';
@@ -61,6 +61,51 @@ function buildPageNumbers(current: number, total: number): (number | '...')[] {
   if (end < total - 1) out.push('...');
   out.push(total);
   return out;
+}
+
+function CreatorTerms({ creator }: { creator: Creator }) {
+  const qc = useQueryClient();
+  const [draft, setDraft] = useState<string | null>(null);
+  const saved = (creator.asr_terms ?? []).join('\n');
+  const value = draft ?? saved;
+  const terms = value.split(/[\n,，、]/).map(t => t.trim()).filter(Boolean);
+  const length = Array.from(terms.join('、')).length;
+  const invalid = terms.length > 40 || length > 260 || terms.some(t => Array.from(t).length > 60);
+  const key = ['creator', creator.id];
+  const update = useMutation({
+    mutationFn: (values: string[]) =>
+      api.patch<Creator>(`/api/creators/${creator.id}/asr-terms`, { asr_terms: values }),
+    onMutate: () => qc.getQueryCache().find({ queryKey: key }),
+    onSuccess: (data, _, original) => {
+      if (!original || original !== qc.getQueryCache().find({ queryKey: key })) return;
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: ['creators'] });
+      setDraft(null);
+      toast.success('转写术语已保存');
+    },
+    onError: (err: Error) => toast.error(err.message || '保存失败，请重试'),
+  });
+
+  return (
+    <details className={s.terms}>
+      <summary>转写术语 · {creator.asr_terms?.length ?? 0}</summary>
+      <p>填写这位博主常用的人名、品牌或专业词汇，每行一个。开启转写上下文后用于后续音频任务，不影响平台字幕和已有文章。</p>
+      <Textarea
+        aria-label="博主转写术语"
+        placeholder={'Planet Labs\nRocket Lab\n星链'}
+        value={value}
+        disabled={update.isPending}
+        aria-invalid={invalid}
+        onChange={e => setDraft(e.target.value)}
+      />
+      <div>
+        <span role="status">{invalid ? '每个术语最多 60 字，' : ''}{terms.length}/40 个 · {length}/260 字（含分隔符）</span>
+        <Button size="sm" disabled={update.isPending || !value} onClick={() => setDraft('')}>清空</Button>
+        <Button size="sm" variant="primary" disabled={update.isPending || invalid || value === saved}
+          onClick={() => update.mutate(terms)}>{update.isPending ? '保存中' : '保存术语'}</Button>
+      </div>
+    </details>
+  );
 }
 
 function VideoThumb({ src, seed }: { src: string | null; seed: number }) {
@@ -528,6 +573,8 @@ export function ImportPage() {
           </div>
         </div>
       ) : null}
+
+      {creator && <CreatorTerms key={creator.id} creator={creator} />}
 
       {isCreatorStopped ? (
         <div className={s.stopNotice}>

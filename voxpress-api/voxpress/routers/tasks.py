@@ -351,6 +351,8 @@ async def _resolve_rerun_stage(s: AsyncSession, task: Task, mode: str) -> str | 
     if not task.video_id:
         return "download"
     if task.stage == "transcribe":
+        if task.asr_job and not task.asr_job.get("id"):
+            return None  # Unknown POST outcome or already transferred to another task.
         return "transcribe"
     if task.stage == "correct":
         return "correct" if transcript_exists else "download"
@@ -463,7 +465,7 @@ async def tasks_summary(
             )
         )
     ).one()
-    total_cost = round(float(subtotal or 0), 4)
+    total_cost = float(subtotal or 0)
     total_tokens = int(
         await s.scalar(
             select(func.coalesce(func.sum(task_rows.c.total_tokens), 0)).where(
@@ -585,7 +587,12 @@ async def create_batch(payload: TaskBatchIn, s: AsyncSession = Depends(get_sessi
 @router.post("/rerun", response_model=TaskRerunOut)
 async def rerun_tasks(payload: TaskRerunIn, s: AsyncSession = Depends(get_session)) -> TaskRerunOut:
     rows = (
-        await s.scalars(select(Task).where(Task.id.in_(payload.task_ids)).order_by(Task.started_at.desc()))
+        await s.scalars(
+            select(Task)
+            .where(Task.id.in_(payload.task_ids))
+            .order_by(Task.started_at.desc(), Task.id)
+            .with_for_update()
+        )
     ).all()
     task_map = {task.id: task for task in rows}
     created: list[UUID] = []
@@ -621,6 +628,10 @@ async def rerun_tasks(payload: TaskRerunIn, s: AsyncSession = Depends(get_sessio
                 else "等待重跑 · 全链路"
             ),
         )
+        if rerun_stage == "transcribe" and task.asr_job:
+            next_task.asr_job = task.asr_job
+            task.asr_job = {"continued_by": str(next_task.id)}
+            next_task.detail = "等待续查已提交的百炼任务"
         if rerun_stage == "save":
             artifact = await s.get(TaskArtifact, task.id)
             if artifact and artifact.organized:

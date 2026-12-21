@@ -421,8 +421,8 @@ async def _interrupt(s, task: Task, error: str | None, *, canceled: bool = False
     run = await _current_run(s, task)
     if run is not None and not run.finished_at:
         _end_run(run, "canceled" if canceled else "failed", task.detail, error)
-        if run.provider == "dashscope":
-            # The provider may have accepted work before the result was lost.
+        if run.provider == "dashscope" and task.stage != "transcribe":
+            # ASR marks pending before POST and reconciles it at the terminal response.
             run.cost_pending = True
         await _rollup_task_metrics(s, task)
 
@@ -514,11 +514,65 @@ async def update_task_progress(
             raise LeaseLost(f"missing active attempt for {task_id}")
         task.progress = progress
         task.eta_sec = None
+        if stage == "transcribe" and task.asr_job and task.asr_job.get("id"):
+            model = task.asr_job["model"]
+            detail = f"续查原百炼任务 · {model}"
         run.detail = task.detail = detail
         run.model = model
         run.provider = provider
         task.updated_at = _now()
     await emit_task_update(task_id)
+
+
+async def begin_asr_job(task_id: UUID, owner: str, metadata: dict) -> None:
+    """Commit the intent before POST. A crash in the uncertain window must not replay it."""
+    async with session_scope() as s:
+        task = await require_lease(s, task_id, owner, "transcribe")
+        run = await _current_run(s, task)
+        if task.asr_job is not None or not run or run.finished_at:
+            raise LeaseLost("转写任务已提交或租约已失效")
+        task.asr_job = {**metadata, "run": str(run.id)}
+        run.model = metadata["model"]
+        run.cost_pending = True
+        await _rollup_task_metrics(s, task)
+
+
+async def accept_asr_job(task_id: UUID, owner: str, provider_id: str) -> None:
+    async with session_scope() as s:
+        task = await require_lease(s, task_id, owner, "transcribe")
+        job = task.asr_job
+        run = await _current_run(s, task)
+        if not job or job.get("id") or not run or job["run"] != str(run.id):
+            raise LeaseLost("转写提交记录已变更")
+        run.asr_provider_id = provider_id
+        task.asr_job = {**job, "id": provider_id}
+
+
+async def settle_asr_job(
+    task_id: UUID, owner: str, provider_id: str | None, usage: dict | None
+) -> None:
+    """Assign the bill to the original POST exactly once, even across manual resumes."""
+    async with session_scope() as s:
+        task = await require_lease(s, task_id, owner, "transcribe")
+        job = task.asr_job
+        if not job or job.get("id") != provider_id:
+            raise LeaseLost("转写任务编号已变更")
+        if job.get("settled"):
+            return
+        run = await s.get(TaskStageRun, UUID(job["run"]))
+        if not run or run.stage != "transcribe" or run.asr_provider_id != provider_id:
+            raise RuntimeError("找不到转写提交记录")
+        original = (
+            task if run.task_id == task_id else await s.get(Task, run.task_id, with_for_update=True)
+        )
+        if usage is None:
+            # Confirmed rejection or failure. Never release an ambiguous submission.
+            task.asr_job = None
+            run.cost_pending = False
+        else:
+            _set_usage(run, usage)
+            task.asr_job = {**job, "settled": True}
+        await _rollup_task_metrics(s, original)
 
 
 async def record_usage(task_id: UUID, lease_owner: str, stage: str, usage: dict) -> None:
@@ -599,8 +653,9 @@ async def mark_task_failed(
             task.status = "queued"
             task.run_after = await _db_now(s) + timedelta(seconds=delay)
             if task.stage == "transcribe":
+                action = "续查原任务" if task.asr_job else "重试转写"
                 task.detail = (
-                    f"{error}，{delay} 秒后重试转写"
+                    f"{error}，{delay} 秒后{action}"
                     f"（第 {task.attempt_count + 1}/{settings.task_max_stage_attempts} 次）"
                 )
             else:
@@ -664,7 +719,9 @@ async def available_rerun_modes(task_id: UUID | str, *, session=None) -> dict[st
             ) is not None or (
                 await s.scalar(select(Transcript.video_id).where(Transcript.video_id == task.video_id).limit(1))
             ) is not None
-        can_resume = task.status in {"failed", "canceled"}
+        can_resume = task.status in {"failed", "canceled"} and not (
+            task.stage == "transcribe" and task.asr_job and not task.asr_job.get("id")
+        )
         can_organize = bool(task.status in {"done", "failed", "canceled"} and task.video_id and transcript_exists)
         can_full = task.status in {"done", "failed", "canceled"}
         return {"resume": can_resume, "organize": can_organize, "full": can_full}

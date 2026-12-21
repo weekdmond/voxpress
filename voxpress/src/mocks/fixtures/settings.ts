@@ -10,6 +10,7 @@ export const defaultSettings: Settings = {
     model: 'qwen3-asr-flash-filetrans',
     language: 'zh',
     enable_initial_prompt: true,
+    diarization_enabled: false,
   },
   corrector: {
     enabled: true,
@@ -57,5 +58,5 @@ export const defaultSettings: Settings = {
 export const availableModels = {
   llm: ['qwen3.6-plus', 'qwen3.6-plus-2026-04-02', 'qwen-plus', 'qwen-plus-latest', 'qwen-turbo', 'qwen-flash'],
   corrector: ['qwen-turbo-latest', 'qwen-turbo', 'qwen-flash', 'qwen3.6-plus', 'qwen3.6-plus-2026-04-02', 'qwen-plus'],
-  transcribe: ['qwen3-asr-flash-filetrans'],
+  transcribe: ['qwen-audio-3.1-asr-flash-filetrans', 'qwen3-asr-flash-filetrans'],
 };

@@ -52,6 +52,7 @@ class CreatorOut(BaseModel):
     handle: str
     name: str
     initial: str = ""
+    asr_terms: list[str] = Field(default_factory=list)
     bio: str | None = None
     region: str | None = None
     avatar_url: str | None = None
@@ -80,6 +81,7 @@ class CreatorOut(BaseModel):
             name=c.name,
             initial=first_grapheme(c.name),
             bio=c.bio,
+            asr_terms=c.asr_terms or [],
             region=c.region,
             avatar_url=c.avatar_url,
             verified=c.verified,
@@ -100,6 +102,23 @@ class CreatorOut(BaseModel):
 
 class ResolveCreatorIn(BaseModel):
     url: str = Field(min_length=1)
+
+
+class CreatorTermsIn(BaseModel):
+    asr_terms: list[str] = Field(max_length=40)
+
+    @field_validator("asr_terms")
+    @classmethod
+    def validate_terms(cls, values: list[str]) -> list[str]:
+        unique: dict[str, str] = {}
+        for value in values:
+            term = " ".join(value.split())
+            if not term or len(term) > 60 or "\x00" in term:
+                raise ValueError("请填写 1 到 60 个字符的术语")
+            unique.setdefault(term.casefold(), term)
+        if len("、".join(unique.values())) > 260:
+            raise ValueError("术语合计最多 260 个字符，含分隔符")
+        return list(unique.values())
 
 
 class CreatorStopIn(BaseModel):
@@ -195,7 +214,16 @@ class ArticleFacetsOut(BaseModel):
     tags: list[ArticleFacetItemOut] = Field(default_factory=list)
 
 
+class TranscriptWordOut(BaseModel):
+    text: str
+    start_ms: int
+    end_ms: int
+    punctuation: str = ""
+
+
 class TranscriptSegmentOut(BaseModel):
+    words: list[TranscriptWordOut] | None = None
+    speaker_id: int | None = None
     ts_sec: int | None = None
     text: str
     number: int | None = None
@@ -478,6 +506,7 @@ class WhisperSettings(BaseModel):
     model: str = Field(default_factory=lambda: app_settings.dashscope_default_asr_model)
     language: Literal["zh", "auto"] = "zh"
     enable_initial_prompt: bool = True
+    diarization_enabled: bool = False
 
 
 class CorrectorSettings(BaseModel):

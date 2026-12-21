@@ -442,6 +442,23 @@ class Audit:
             g.locator("main").get_by_text("光谱课堂", exact=True).first.click()
             self.see("博主视频库")
             assert urlsplit(g.url).path == f"/library/{self.creator}"
+        with self.test("博主术语保存、去重、刷新和清空"):
+            self.go(f"/library/{self.creator}")
+            self.text("转写术语 · 0").click()
+            field = g.get_by_label("博主转写术语")
+            field.fill("字" * 61)
+            expect(self.btn("保存术语")).to_be_disabled()
+            field.fill("Planet Labs\n星链，planet labs")
+            with g.expect_response("**/asr-terms") as saved:
+                self.btn("保存术语").click()
+            assert saved.value.json()["asr_terms"] == ["Planet Labs", "星链"]
+            self.go(f"/library/{self.creator}")
+            self.text("转写术语 · 2").click()
+            expect(field).to_have_value("Planet Labs\n星链")
+            self.btn("清空").click()
+            with g.expect_response("**/asr-terms") as cleared:
+                self.btn("保存术语").click()
+            assert cleared.value.json()["asr_terms"] == []
         with self.test("视频库全选入队，任务列表实时更新，文章可回看字幕"):
             self.go(f"/library/{self.creator}")
             self.btn("全选").click()
@@ -461,6 +478,26 @@ class Audit:
             self.see("3 已转文章")
             self.text("光谱练习第1课").click()
             self.see("实验第一句")
+        with self.test("模拟转写文件的毫秒时间、说话人和逐词展开"):
+            def add_timing(route):
+                response = route.fetch()
+                article = response.json()
+                article["segments"][0].update(
+                    start_ms=120, end_ms=1234, speaker_id=0,
+                    words=[dict(text="实验", start_ms=121, end_ms=350, punctuation="")],
+                )
+                route.fulfill(response=response, json=article)
+
+            pattern = "**/api/articles/*"
+            g.route(pattern, add_timing)
+            try:
+                g.reload()
+                self.btn("原始稿").click()
+                self.see("说话人 1 · 00:00:00.120")
+                self.text("逐词时间 · 1").click()
+                self.see("00:00:00.121 – 00:00:00.350")
+            finally:
+                g.unroute(pattern, add_timing)
         with self.test("手动执行系统任务并查看详情"):
             self.go("/tasks")
             self.btn("系统任务").click()
@@ -499,6 +536,25 @@ class Audit:
             self.go("/settings")
             expect(field).to_have_value(name)
             assert name not in self.download(self.btn("导出 JSON")).decode()
+        with self.test("千问 3.1 设置、说话人分离和切回旧版"):
+            model = g.get_by_label("转写模型")
+            old = model.input_value()
+            new = "qwen-audio-3.1-asr-flash-filetrans"
+            with g.expect_response("**/api/settings") as changed:
+                model.select_option(new)
+            assert changed.value.json()["whisper"]["model"] == new
+            speaker = g.get_by_label("说话人分离")
+            with g.expect_response("**/api/settings") as enabled:
+                speaker.click()
+            assert enabled.value.json()["whisper"]["diarization_enabled"]
+            expect(speaker).to_be_checked()
+            self.go("/settings")
+            expect(speaker).to_be_checked()
+            expect(model).to_have_value(new)
+            with g.expect_response("**/api/settings") as restored:
+                model.select_option(old)
+            assert not restored.value.json()["whisper"]["diarization_enabled"]
+            expect(speaker).to_have_count(0)
             field.fill("")
             with g.expect_response("**/api/settings") as cleared:
                 button.click()

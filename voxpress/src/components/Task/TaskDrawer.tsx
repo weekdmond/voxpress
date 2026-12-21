@@ -177,7 +177,7 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
                 </div>
                 <div className={s.sumCell}>
                   <b>{totalTokens ? formatCount(totalTokens) : '—'}</b>
-                  <span>LLM tokens</span>
+                  <span>模型 Token 总量</span>
                 </div>
                 <div className={s.sumCell}>
                   <b>{t.primary_model ?? '—'}</b>
@@ -212,7 +212,7 @@ export function TaskDrawer({ taskId, onClose, onRerun, onCancel }: TaskDrawerPro
                       ? { value: '—', label: '等待中', zero: true }
                       : r.cost_pending || r.cost_cny > 0
                       ? {
-                          value: r.cost_cny ? `¥${r.cost_cny.toFixed(4)}` : '待核',
+                          value: r.cost_cny ? formatCost(r.cost_cny, false, 4) : '待核',
                           label: r.cost_pending ? '费用待核' : '本步成本',
                           zero: false,
                         }

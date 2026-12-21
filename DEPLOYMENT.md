@@ -40,6 +40,7 @@
 - 抖音浏览器首次发布前，从已审核的发布包运行 `sudo bash scripts/install-douyin-browser.sh` 准备 `voxpress-douyin.socket`。Playwright 升级后重新执行。详见[网页接入部署与回退](docs/upgrades/2026-12-18-douyin-browser.md)。
 - YouTube 媒体兼容性更新首次发布前，在生产主机运行 `sudo bash scripts/install-youtube-runtime.sh`，为后端单独安装 Deno 并检查 FFmpeg 工具。详见[YouTube 媒体发布与回退](docs/upgrades/2026-12-18-youtube-media.md)。
 - 转写使用百炼北京接口、归档在新加坡时，发布后需按工作区配置北京私有临时桶。详见[临时桶权限、过期规则和验收](docs/upgrades/2026-12-21-asr-audio.md#启用与回退)。单独发布代码不会切换已有工作区的存储位置。
+- 试用千问 Audio 3.1 前，先完成租户迁移并核对在途转写。参见[模型切换、续查及回退](docs/upgrades/2026-12-21-audio-31.md#发布与回退)。
 - Nginx：listen `0.0.0.0:8080`（**不是** 80/443），配置 `/etc/nginx/sites-available/voxpress`
 
 **PG 机（`43.98.194.178`）**：
@@ -852,7 +853,7 @@ dig app.speechfolio.com +short
 | **硬件合计** | | **~¥222/月** |
 | DashScope qwen3.6-plus（organize） | 单篇 input 2k + output 3k ≈ ¥0.040 | |
 | DashScope qwen-turbo（correct） | 单篇 ≈ ¥0.002 | |
-| DashScope ASR | 5 分钟音频 ≈ ¥0.066 | |
+| DashScope ASR（旧版） | 5 分钟音频 ≈ ¥0.066 | Audio 3.1 按实际输入输出 Token 另计，见[计费说明](docs/upgrades/2026-12-21-audio-31.md#费用与恢复) |
 | DashScope annotate_background | 单篇 ≈ ¥0.011 | |
 | **DashScope 单篇总成本** | | **≈ ¥0.12** |
 | DashScope 月总计 | 400 × 30 × ¥0.12 | **~¥1440/月** |

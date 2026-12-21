@@ -65,3 +65,24 @@ def test_missing_prices_and_incomplete_usage_preserve_known_subtotals():
         merged = merge_usage(usage, {"cost_cny": 0.12})
         assert merged["cost_pending"] is True
         assert merged["cost_cny"] == 0.12
+
+
+def test_audio_31_per_region_prices_do_not_fall_back_to_audio_seconds():
+    from voxpress.config import AUDIO_31
+
+    tokens = {"input_tokens": 714, "output_tokens": 199, "total_tokens": 913, "duration": 57}
+    beijing = asr_usage(AUDIO_31, duration_sec=57, usage=tokens, region="cn-beijing")
+    assert beijing["cost_cny"] == 0.0011085 and not beijing["cost_pending"]
+    assert merge_usage(beijing, beijing)["cost_cny"] == 0.002217
+    abroad = asr_usage(AUDIO_31, duration_sec=57, usage=tokens, region="ap-southeast-1")
+    assert abroad["cost_cny"] == round((714 * 1.094 + 199 * 3.427) / 1e6, 9)
+    assert asr_usage(AUDIO_31, duration_sec=57, usage=tokens)["cost_pending"]
+    for incomplete in (
+        None,
+        {},
+        {"input_tokens": 714},
+        dict(tokens, total_tokens=2),
+        dict(tokens, output_tokens=-1),
+    ):
+        result = asr_usage(AUDIO_31, duration_sec=57, usage=incomplete, region="cn-beijing")
+        assert result["cost_pending"] and result["cost_cny"] == 0

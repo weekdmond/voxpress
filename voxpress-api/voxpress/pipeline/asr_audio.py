@@ -127,3 +127,76 @@ async def prepare_asr_audio(path: Path, archive_key: str, api_base_url: str) -> 
         raise MediaStoreError(
             f"转写暂存失败，请检查 {region} 临时桶及读写权限（{type(exc).__name__}）"
         ) from None
+
+
+async def discard_staged_audio(job: dict, api_base_url: str) -> None:
+    """After lease recovery, only remove our own temporary object in its original bucket."""
+    require_tenant()
+    key = job.get("temp_key")
+    if not key or not key.startswith(f"{object_key_prefix()}asr-temp/"):
+        return
+    try:
+        config = await load_oss_runtime_settings()
+        region = asr_oss_region(api_base_url)
+        if (
+            not region
+            or not config.enabled
+            or config.asr_bucket != job.get("temp_bucket")
+            or not config.asr_bucket
+            or config.asr_bucket == config.bucket
+        ):
+            return
+        bucket = oss2.Bucket(
+            oss2.AuthV4(config.access_key_id, config.access_key_secret),
+            f"https://oss-{region}.aliyuncs.com",
+            config.asr_bucket,
+            region=region,
+        )
+        await asyncio.to_thread(_discard, bucket, key)
+    except Exception:
+        logger.warning("恢复转写后无法清理临时副本，等待桶生命周期清理")
+
+
+async def prepare_speaker_audio(path: Path, archive_key: str, api_base_url: str) -> AsrAudio:
+    """Diarization needs mono. Never upload the derived file over a video archive."""
+    require_tenant()
+    if not (await load_oss_runtime_settings()).asr_bucket:
+        raise MediaStoreError("说话人分离需要配置独立的转写临时桶")
+    mono = path.with_name(f"{uuid4().hex}.wav")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-n",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(mono),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            if await asyncio.wait_for(proc.wait(), timeout=600):
+                raise MediaStoreError("说话人分离的单声道音频转换失败")
+        except (asyncio.CancelledError, TimeoutError) as exc:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            if isinstance(exc, TimeoutError):
+                raise MediaStoreError("单声道音频转换超时，未提交百炼") from None
+            raise
+        audio = await prepare_asr_audio(mono, archive_key, api_base_url)
+        if not audio.temporary:
+            raise MediaStoreError("转写临时桶设置已变更，未提交说话人分离")
+        return audio
+    finally:
+        mono.unlink(missing_ok=True)

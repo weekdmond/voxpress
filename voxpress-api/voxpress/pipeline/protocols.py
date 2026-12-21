@@ -37,6 +37,10 @@ class TranscriptResult:
     segments: list[tuple[int, str]]  # (ts_sec, text)
     raw_text: str = ""
     source: str = "audio"
+    timeline: list[dict] | None = None
+    asr_model: str | None = None
+    asr_language: str | None = None
+    asr_prompt: str | None = None
 
     def __post_init__(self) -> None:
         if not self.raw_text:

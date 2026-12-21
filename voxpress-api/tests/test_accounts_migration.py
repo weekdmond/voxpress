@@ -118,6 +118,7 @@ async def test_legacy_adoption_and_future_migrations(tmp_path, monkeypatch):
             assert tasks[0] == ("queued", 0, True, 1, 60, 0, True)
             assert tasks[1][:5] == ("running", 1, False, 1, 60)
             assert float(tasks[1].cost_cny) == 0.3 and not tasks[1][-1]
+            assert after["asr_terms"] == []
             assert after["imported_by_user_id"] is None
             assert after["import_method"] == "legacy_unknown"
             assert (
@@ -145,9 +146,19 @@ async def test_legacy_adoption_and_future_migrations(tmp_path, monkeypatch):
         await command("alembic", "upgrade", "head")
         async with engine.connect() as conn:
             for current in [schema, newcomer.schema]:
+                assert await conn.scalar(
+                    text("""
+                        SELECT count(*) FROM information_schema.columns WHERE table_schema=:schema
+                        AND (table_name, column_name) IN (
+                          ('creators', 'asr_terms'), ('transcripts', 'asr_timeline'),
+                          ('tasks', 'asr_job'), ('task_stage_runs', 'asr_provider_id')
+                        )
+                    """),
+                    {"schema": current},
+                ) == 4
                 assert (
                     await conn.scalar(text(f'SELECT version_num FROM "{current}".alembic_version'))
-                    == "c8e7f6a5b432"
+                    == "d3f8a1b64207"
                 )
                 assert (
                     await conn.scalar(
