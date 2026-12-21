@@ -416,6 +416,8 @@ export interface Settings {
     region: string | null;
     endpoint: string | null;
     bucket: string | null;
+    asr_bucket?: string | null;
+    asr_region?: string | null;
   };
   storage: {
     audio_retain_days: number;

@@ -580,12 +580,17 @@ class OssSettingsOut(BaseModel):
     region: str | None = None
     endpoint: str | None = None
     bucket: str | None = None
+    asr_bucket: str | None = None
+    asr_region: str | None = None
 
 
 class OssSettingsPatch(BaseModel):
     region: str | None = None
     endpoint: str | None = None
     bucket: str | None = None
+    asr_bucket: str | None = Field(
+        default=None, pattern=r"^(?:[a-z0-9][a-z0-9-]{1,61}[a-z0-9])?$"
+    )
     access_key_id: str | None = None
     access_key_secret: str | None = None
 

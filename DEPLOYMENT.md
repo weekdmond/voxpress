@@ -39,6 +39,7 @@
 - systemd 单元：`voxpress-api.service`、`voxpress-worker.service`
 - 抖音浏览器首次发布前，从已审核的发布包运行 `sudo bash scripts/install-douyin-browser.sh` 准备 `voxpress-douyin.socket`。Playwright 升级后重新执行。详见[网页接入部署与回退](docs/upgrades/2026-12-18-douyin-browser.md)。
 - YouTube 媒体兼容性更新首次发布前，在生产主机运行 `sudo bash scripts/install-youtube-runtime.sh`，为后端单独安装 Deno 并检查 FFmpeg 工具。详见[YouTube 媒体发布与回退](docs/upgrades/2026-12-18-youtube-media.md)。
+- 转写使用百炼北京接口、归档在新加坡时，发布后需按工作区配置北京私有临时桶。详见[临时桶权限、过期规则和验收](docs/upgrades/2026-12-21-asr-audio.md#启用与回退)。单独发布代码不会切换已有工作区的存储位置。
 - Nginx：listen `0.0.0.0:8080`（**不是** 80/443），配置 `/etc/nginx/sites-available/voxpress`
 
 **PG 机（`43.98.194.178`）**：

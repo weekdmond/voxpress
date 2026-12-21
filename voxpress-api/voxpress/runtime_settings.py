@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,6 +46,20 @@ def _normalize_oss_endpoint(*, endpoint: str, region: str) -> str:
     return f"https://{endpoint.rstrip('/')}"
 
 
+def asr_oss_region(api_base_url: str) -> str | None:
+    """Only known DashScope endpoints can select a staging region."""
+    try:
+        url = urlsplit(api_base_url)
+    except ValueError:
+        return None
+    if url.scheme != "https":
+        return None
+    return {
+        "dashscope.aliyuncs.com": "cn-beijing",
+        "dashscope-intl.aliyuncs.com": "ap-southeast-1",
+    }.get(url.netloc.lower())
+
+
 @dataclass(slots=True)
 class DashScopeRuntimeSettings:
     api_key: str
@@ -76,6 +91,7 @@ class OssRuntimeSettings:
     access_key_id: str
     access_key_secret: str
     sign_expires_sec: int
+    asr_bucket: str = ""
 
     @property
     def enabled(self) -> bool:
@@ -127,6 +143,7 @@ def build_oss_runtime_settings(
             raw.get("access_key_secret"), _legacy_default('oss_access_key_secret')
         ),
         sign_expires_sec=app_settings.oss_sign_expires_sec,
+        asr_bucket=_clean_str(raw.get("asr_bucket")),
     )
 
 

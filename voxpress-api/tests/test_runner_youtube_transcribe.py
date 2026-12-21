@@ -84,7 +84,8 @@ async def test_youtube_transcribe_falls_back_to_audio(monkeypatch, tmp_path, lim
             calls.append(f"transcribe:{language}:{initial_prompt}")
             return TranscriptResult(segments=[(0, "音频兜底")])
 
-    async def fake_transcriber_backend():
+    async def fake_transcriber_backend(_task_id, _owner, archive_key):
+        assert archive_key == "existing-audio"
         return FakeTranscriber()
 
     async def fake_current_whisper_language():
@@ -177,7 +178,8 @@ async def test_youtube_audio_fallback_archives_audio_without_shadowing_key_build
         async def transcribe(self, _audio_path, *, language: str = "zh", initial_prompt: str | None = None):
             return TranscriptResult(segments=[(0, "音频兜底")])
 
-    async def fake_transcriber_backend():
+    async def fake_transcriber_backend(_task_id, _owner, archive_key):
+        assert archive_key == "youtube/audio/youtube:KJ-efTR7WxM.m4a"
         return FakeTranscriber()
 
     async def fake_current_whisper_language():

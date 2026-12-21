@@ -82,6 +82,7 @@ export function SettingsPage() {
   const corrector = useDraft(settings?.corrector.template);
   const baseUrl = useDraft(settings?.dashscope.base_url, true);
   const apiKey = useDraft('', true);
+  const asrBucket = useDraft(settings?.oss.asr_bucket ?? '', true);
   const proxy = useDraft(settings?.youtube_proxy.url, true);
 
   const patch = useMutation({
@@ -99,6 +100,7 @@ export function SettingsPage() {
         if (submitted.dashscope.api_key) apiKey.acknowledge(submitted.dashscope.api_key);
       }
       if (submitted.youtube_proxy?.url !== undefined) proxy.acknowledge(submitted.youtube_proxy.url);
+      if (submitted.oss?.asr_bucket != null) asrBucket.acknowledge(submitted.oss.asr_bucket);
       toast.success('已保存');
     },
     onError: (err: Error) => toast.error(err.message || '保存失败'),
@@ -216,6 +218,12 @@ export function SettingsPage() {
   const dashscopeDirty =
     baseUrl.value !== settings.dashscope.base_url || apiKey.value.trim().length > 0;
   const youtubeProxyDirty = proxy.value.trim() !== settings.youtube_proxy.url;
+  const bucket = asrBucket.value.trim();
+  const bucketError = !bucket ? null
+    : !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)
+      ? '桶名限 3–63 位小写字母、数字和中划线，首尾不能是中划线。'
+      : bucket === settings.oss.bucket ? '临时桶和归档桶需要分开。'
+      : !settings.oss.asr_region ? '请先保存百炼北京或新加坡接口地址。' : null;
   const llmModelSuggestions = Array.from(new Set([settings.llm.model, ...(models?.llm ?? [])]));
   const whisperModelSuggestions = Array.from(new Set([settings.whisper.model, ...(models?.transcribe ?? [])]));
   const correctorModelSuggestions = Array.from(new Set([settings.corrector.model, ...(models?.corrector ?? [])]));
@@ -441,6 +449,31 @@ export function SettingsPage() {
             <span>{settings.whisper.enable_initial_prompt ? '已启用' : '已关闭'}</span>
           </label>
         </Field>
+        <Field
+          label="转写临时桶"
+          help={bucketError || (
+            <>
+              {settings.oss.asr_region && <>请使用 {settings.oss.asr_region} 的独立私有 OSS 桶，开启按天过期。</>}
+              转写时检查桶配置。留空使用原归档链接。
+            </>
+          )}
+        >
+          <Input
+            aria-label="转写临时桶"
+            aria-invalid={!!bucketError}
+            value={asrBucket.value}
+            placeholder="填写 OSS 桶名"
+            onChange={(e) => asrBucket.change(e.target.value)}
+          />
+        </Field>
+        <Row style={{ justifyContent: 'flex-end' }}>
+          <Button
+            disabled={!!bucketError || bucket === (settings.oss.asr_bucket ?? '') || patch.isPending}
+            onClick={() => patch.mutate({ oss: { asr_bucket: bucket } })}
+          >
+            保存临时桶
+          </Button>
+        </Row>
       </Box>
 
       {/* Corrector */}

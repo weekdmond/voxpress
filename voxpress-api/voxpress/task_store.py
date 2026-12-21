@@ -598,7 +598,13 @@ async def mark_task_failed(
             delay = min(60, 2**task.attempt_count)
             task.status = "queued"
             task.run_after = await _db_now(s) + timedelta(seconds=delay)
-            task.detail = f"连接失败，{delay} 秒后重试"
+            if task.stage == "transcribe":
+                task.detail = (
+                    f"{error}，{delay} 秒后重试转写"
+                    f"（第 {task.attempt_count + 1}/{settings.task_max_stage_attempts} 次）"
+                )
+            else:
+                task.detail = f"连接失败，{delay} 秒后重试"
         else:
             task.status = "failed"
             task.error = error

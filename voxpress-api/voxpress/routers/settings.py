@@ -22,6 +22,7 @@ from voxpress.pipeline.youtube_ytdlp import (
 )
 from voxpress.prompts import DEFAULT_CORRECTOR_TEMPLATE
 from voxpress.runtime_settings import (
+    asr_oss_region,
     build_dashscope_runtime_settings,
     build_oss_runtime_settings,
     build_prompt_runtime_settings,
@@ -125,6 +126,15 @@ async def patch_settings(
     for key, value in updates.items():
         merged[key] = {**merged[key], **value}
     merged = _normalize_settings_dict(merged)
+    oss = merged["oss"]
+    if oss["asr_bucket"] and (
+        {"bucket", "asr_bucket"}.intersection(updates.get("oss", {}))
+        or "base_url" in updates.get("dashscope", {})
+    ):
+        if not oss["asr_region"]:
+            raise ApiError("转写临时桶仅支持百炼北京或新加坡 HTTPS 地址", status_code=400)
+        if oss["asr_bucket"] == oss["bucket"]:
+            raise ApiError("转写临时桶需要与归档桶分开", status_code=400)
     for k in updates:
         v = dict(merged[k])
         # Preserve secret fields that SettingsOut intentionally omits.
@@ -433,6 +443,8 @@ def _normalize_settings_dict(data: dict) -> dict:
     oss["region"] = oss_runtime.region or None
     oss["endpoint"] = oss_runtime.endpoint or None
     oss["bucket"] = oss_runtime.bucket or None
+    oss["asr_bucket"] = oss_runtime.asr_bucket or None
+    oss["asr_region"] = asr_oss_region(dashscope_runtime.api_base_url)
     normalized["oss"] = oss
 
     storage = {**_DEFAULTS.storage.model_dump(), **dict(normalized.get("storage") or {})}
@@ -446,7 +458,7 @@ def _prepare_settings_value_for_storage(key: str, value: dict) -> dict:
         allowed = ("api_key", "base_url")
         return {field: raw[field] for field in allowed if field in raw}
     if key == "oss":
-        allowed = ("region", "endpoint", "bucket", "access_key_id", "access_key_secret")
+        allowed = ("region", "endpoint", "bucket", "asr_bucket", "access_key_id", "access_key_secret")
         return {field: raw[field] for field in allowed if field in raw}
     if key == "prompt":
         runtime = build_prompt_runtime_settings(raw)

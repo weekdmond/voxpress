@@ -48,6 +48,7 @@ Things that need product or engineering decisions later.
 
 ## Records
 
+- [2026-12-21 转写音频同地域暂存与有限重试](./upgrades/2026-12-21-asr-audio.md)
 - [2026-12-18 任务事件流断开与连接回收](./upgrades/2026-12-18-task-stream.md)
 - [2026-12-18 阅读器标签编辑和页面加载恢复](./upgrades/2026-12-18-ui-recovery.md)
 - [2026-12-18 UI 审查 P1 修复与回归](./upgrades/2026-12-18-ui-p1.md)

@@ -481,7 +481,33 @@ class Audit:
             assert self.link("https://youtu.be/LabVideo001").ok
             self.see("任务已创建")
 
+    def asr_settings(self):
+        with self.test("转写临时桶校验、保存、刷新、导出脱敏和清空"):
+            self.go("/settings")
+            g = self.g
+            field = g.get_by_label("转写临时桶")
+            button = self.btn("保存临时桶")
+            self.see("cn-beijing")
+            field.fill("https://invalid.example/")
+            expect(button).to_be_disabled()
+            self.see("桶名限")
+            name = "test-asr-" + self.engine
+            field.fill(" " + name + " ")
+            with g.expect_response("**/api/settings") as saved:
+                button.click()
+            assert saved.value.json()["oss"]["asr_bucket"] == name
+            self.go("/settings")
+            expect(field).to_have_value(name)
+            assert name not in self.download(self.btn("导出 JSON")).decode()
+            field.fill("")
+            with g.expect_response("**/api/settings") as cleared:
+                button.click()
+            assert cleared.value.json()["oss"]["asr_bucket"] is None
+            self.go("/settings")
+            expect(field).to_have_value("")
+
     def settings(self):
+        self.asr_settings()
         g = self.g
         with self.test("无效的抖音 Cookie 文件被拒绝"):
             self.go("/settings")
@@ -1103,6 +1129,7 @@ class Audit:
             self.see("提交新任务")
             self.shot("home")
         self.stream_navigation()
+        self.asr_settings()
         with self.test("跨浏览器上传、生成、核对原文与下载"):
             self.go("/imports")
             name = self.engine + ".txt"

@@ -18,6 +18,7 @@ from voxpress.db import session_scope
 from voxpress.local_sources import is_local, local_stage
 from voxpress.models import Creator, SettingEntry, TaskArtifact
 from voxpress.pipeline import runner
+from voxpress.pipeline.dashscope import AsrJobFailed
 from voxpress.task_store import (
     cancel_task as cancel_task_record,
     claim_next_task,
@@ -326,10 +327,11 @@ async def _run_claimed_task(stage: str, task_id: UUID, lease_owner: str) -> None
         logger.info("task %s canceled because creator is stopped", task_id)
     except Exception as exc:  # noqa: BLE001
         logger.exception("task %s failed at stage %s", task_id, stage)
-        # A failed download connection is safe to repeat. Do not replay model
-        # submissions on a timeout when the provider may already be billing.
-        retryable = stage == "download" and isinstance(
-            exc, (httpx.ConnectError, httpx.ConnectTimeout)
+        # Never replay a model submission on transport errors or timeouts.
+        retryable = (
+            stage == "download" and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+        ) or (
+            stage == "transcribe" and isinstance(exc, AsrJobFailed) and exc.retryable
         )
         await mark_task_failed(
             task_id, lease_owner=lease_owner, error=str(exc), retryable=retryable

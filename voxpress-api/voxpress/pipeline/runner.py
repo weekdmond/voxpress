@@ -136,14 +136,26 @@ class TaskRunner:
                 raise RuntimeError(f"task {task_id} missing")
         return await self._task_platform(task)
 
-    async def _transcriber_backend(self) -> Transcriber:
+    async def _transcriber_backend(
+        self, task_id: UUID, lease_owner: str, archive_key: str | None
+    ) -> Transcriber:
         if app_settings.pipeline == "stub":
             return StubTranscriber()
         from voxpress.pipeline.dashscope import DashScopeFileTranscriber
 
+        if not archive_key:
+            raise MediaStoreError("转写音频未归档，未提交百炼")
+
+        async def check_lease() -> None:
+            # A cross-region upload may outlast the lease or a user cancellation.
+            async with session_scope() as s:
+                await require_lease(s, task_id, lease_owner, "transcribe")
+
         whisper_row = await self._load_settings_entry("whisper")
         whisper_model = (whisper_row or {}).get("model", app_settings.dashscope_default_asr_model)
-        return DashScopeFileTranscriber(model=whisper_model)
+        return DashScopeFileTranscriber(
+            model=whisper_model, archive_key=archive_key, before_submit=check_lease
+        )
 
     async def _llm_backend(self) -> LLMBackend:
         if app_settings.pipeline == "stub":
@@ -324,15 +336,18 @@ class TaskRunner:
                 raise
             else:
                 if object_key:
+                    stored_audio_object_key = object_key
                     async with session_scope() as s:
                         await require_lease(s, task_id, lease_owner, "transcribe")
                         video = await s.get(Video, ctx.video.id)
                         if video is not None:
                             video.audio_object_key = object_key
-        transcriber = await self._transcriber_backend()
-        language = await self.current_whisper_language()
-        initial_prompt = await self.build_initial_prompt(task_id)
         try:
+            transcriber = await self._transcriber_backend(
+                task_id, lease_owner, stored_audio_object_key
+            )
+            language = await self.current_whisper_language()
+            initial_prompt = await self.build_initial_prompt(task_id)
             transcript = await transcriber.transcribe(
                 audio_path,
                 language=language,
