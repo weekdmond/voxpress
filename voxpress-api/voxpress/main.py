@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from voxpress import __version__
+from voxpress import __version__, article_reading
 from voxpress.config import settings
 from voxpress.errors import ApiError, api_error_handler
 from voxpress.auth_middleware import AuthenticationMiddleware
@@ -49,6 +49,7 @@ def create_app() -> FastAPI:
     app.include_router(imports.router)
     app.include_router(creators.router)
     app.include_router(videos.router)
+    app.include_router(article_reading.router)
     app.include_router(articles.router)
     app.include_router(tasks.router)
     app.include_router(system_jobs.router)

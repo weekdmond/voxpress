@@ -23,7 +23,7 @@ import { toast } from 'sonner';
 import { Page } from '@/layouts/AppShell';
 import { LoadNotice, LoadingNotice } from '@/components/LoadNotice';
 import { ArticleTags } from '@/components/Reader/ArticleTags';
-import { ClaudeShareDialog } from '@/components/ClaudeShare/ClaudeShareDialog';
+import { AiShareDialog } from '@/components/AiShare/AiShareDialog';
 import { TaskDrawer } from '@/components/Task/TaskDrawer';
 import { Avatar, Button, Chip, ConfirmDialog, Icon } from '@/components/primitives';
 import {
@@ -52,7 +52,7 @@ export function ArticlePage() {
   const [fromStage, setFromStage] = useState<RebuildStage>('auto');
   const [taskDrawerId, setTaskDrawerId] = useState<string | null>(null);
   const [confirmRebuild, setConfirmRebuild] = useState(false);
-  const [claudeShareOpen, setClaudeShareOpen] = useState(false);
+  const [aiShareOpen, setAiShareOpen] = useState(false);
   const hasListContext = location.search.length > 1;
   const listState = parseArticleListState(location.search);
   const listParams = buildArticleListApiParams(listState).toString();
@@ -329,10 +329,10 @@ export function ArticlePage() {
               </Button>
               <Button
                 size="sm"
-                onClick={() => setClaudeShareOpen(true)}
+                onClick={() => setAiShareOpen(true)}
                 icon={<Icon name="sparkle" size={12} />}
               >
-                发给 Claude
+                发给 AI
               </Button>
               <Button
                 size="sm"
@@ -402,10 +402,10 @@ export function ArticlePage() {
         />
       ) : null}
 
-      <ClaudeShareDialog
-        open={claudeShareOpen}
+      <AiShareDialog
+        open={aiShareOpen}
         articleIds={[art.id]}
-        onClose={() => setClaudeShareOpen(false)}
+        onClose={() => setAiShareOpen(false)}
       />
 
       <ConfirmDialog

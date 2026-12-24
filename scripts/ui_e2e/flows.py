@@ -5,6 +5,7 @@ import re
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import httpx
 from playwright.sync_api import expect, sync_playwright
 
 TXT = "时间管理"
@@ -162,6 +163,54 @@ class Audit:
             control.click()
         return d.value.path().read_bytes()
 
+    def ai_reading(self, marker):
+        g = self.g
+        with self.test("AI 只读分享、无登录取文稿和撤销"):
+            before = len(self.requests)
+            self.btn("发给 AI").click()
+            dialog = g.get_by_role("dialog", name="发给 AI")
+            field = dialog.get_by_label("将复制的内容")
+            prompt = field.input_value()
+            manuscript = self.download(self.btn("下载文稿")).decode()
+            assert marker in manuscript and prompt == "请先读完这篇文稿，等我提问。\n\n" + manuscript
+            article_id = urlsplit(g.url).path.split("/")[-1]
+            exported = self.context.request.get(self.url + "/api/articles/" + article_id + "/export.md")
+            assert exported.ok and manuscript == exported.text().strip()
+            assert not any(k in prompt for k in ("回写", "优化", "长镜头示范", "article_id", "local://"))
+            assert not any("share/link" in path for _, path, _ in self.requests[before:])
+            for label in ["ChatGPT", "Gemini", "Claude"]:
+                href = dialog.get_by_role("link", name=label).get_attribute("href")
+                assert href.startswith("https://") and "?" not in href
+            if self.engine == "chromium":
+                self.context.grant_permissions(["clipboard-read", "clipboard-write"])
+                self.btn("复制阅读请求和全文").click()
+                self.see("已复制，请粘贴到 AI 对话中")
+                assert g.evaluate("navigator.clipboard.readText()") == prompt
+                self.shot("ai-share")
+            g.set_viewport_size({"width": 390, "height": 844})
+            self.shot("ai-share-mobile")
+            assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+            self.btn("生成只读链接").click()
+            expect(self.btn("复制阅读请求和链接")).to_be_visible()
+            url = field.input_value().splitlines()[-1]
+            assert url.startswith(self.url + "/api/articles/share/read?key=")
+            with httpx.Client(trust_env=False) as visitor:
+                assert visitor.get(url).text == manuscript
+                if self.engine == "chromium":
+                    self.btn("复制阅读请求和链接").click()
+                    g.wait_for_function("async () => (await navigator.clipboard.readText()).includes('/share/read?key=')")
+                    assert g.evaluate("navigator.clipboard.readText()") == field.input_value()
+                g.keyboard.press("Escape")
+                expect(dialog).to_have_count(0)
+                self.btn("发给 AI").click()
+                self.btn("撤销链接").click()
+                self.see("链接已撤销")
+                assert visitor.get(url).status_code == 404
+            assert field.input_value() == prompt
+            g.keyboard.press("Escape")
+            expect(dialog).to_have_count(0)
+        g.set_viewport_size({"width": 1440, "height": 900})
+
     def base_flows(self):
         g = self.g
         with self.test("未登录拦截、错误密码和正确登录"):
@@ -240,11 +289,9 @@ class Audit:
         self.see("镜头二")
         self.article = urlsplit(g.url).path
         self.shot("article")
-        with self.test("单篇 Markdown 内容和原稿包下载"):
+        with self.test("单篇 Markdown 导出"):
             assert SRT in self.download(self.btn("导出 .md")).decode()
-            self.btn("发给 Claude").click()
-            bundle = self.download(self.text("下载原稿包")).decode()
-            assert "长镜头示范" in bundle and SRT in bundle
+        self.ai_reading(SRT)
         with self.test("文章标签按钮提供可观察操作"):
             self.go(self.article)
             self.see("镜头二")
@@ -294,6 +341,11 @@ class Audit:
             downloads = []
             g.on("download", lambda d: downloads.append(d))
             self.btn("全选").click()
+            self.btn("发给 AI").click()
+            dialog = g.get_by_role("dialog", name="发给 AI")
+            batch = dialog.get_by_label("将复制的内容").input_value()
+            assert batch.startswith("请先读完这些文稿") and all(title in batch for title in (TXT, SRT, VTT))
+            dialog.get_by_role("button", name="关闭").click()
             self.btn("导出").click()
             g.wait_for_timeout(1200)
             assert len(downloads) == 3 and all(
@@ -1198,6 +1250,7 @@ class Audit:
             self.see("跨浏览器资料")
             self.shot("article")
             assert self.download(self.text("下载原件")) == data
+        self.ai_reading(self.engine)
         self.edit_tags(urlsplit(g.url).path)
         with self.test("小屏主导航逐个切换"):
             g.set_viewport_size({"width": 390, "height": 844})

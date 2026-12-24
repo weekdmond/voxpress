@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-do
 import { toast } from 'sonner';
 import { Page, PageHead } from '@/layouts/AppShell';
 import { LoadNotice, LoadingNotice } from '@/components/LoadNotice';
-import { ClaudeShareDialog } from '@/components/ClaudeShare/ClaudeShareDialog';
+import { AiShareDialog } from '@/components/AiShare/AiShareDialog';
 import { TaskDrawer } from '@/components/Task/TaskDrawer';
 import { useCrossPageSelection } from '@/hooks/useCrossPageSelection';
 import { Avatar, ConfirmDialog, Icon, Select } from '@/components/primitives';
@@ -160,7 +160,7 @@ export function ArticlesPage() {
   const [rebuildStage, setRebuildStage] = useState<RebuildStage>('auto');
   const [taskDrawerId, setTaskDrawerId] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
-  const [claudeShareOpen, setClaudeShareOpen] = useState(false);
+  const [aiShareOpen, setAiShareOpen] = useState(false);
 
   useEffect(() => {
     setQDraft(q);
@@ -730,8 +730,8 @@ export function ArticlesPage() {
           >
             删除
           </button>
-          <button className={s.stickyGhost} onClick={() => setClaudeShareOpen(true)}>
-            发给 Claude
+          <button className={s.stickyGhost} onClick={() => setAiShareOpen(true)}>
+            发给 AI
           </button>
           <button
             className={s.stickyPrimary}
@@ -751,10 +751,10 @@ export function ArticlesPage() {
         />
       ) : null}
 
-      <ClaudeShareDialog
-        open={claudeShareOpen}
+      <AiShareDialog
+        open={aiShareOpen}
         articleIds={selectedIds}
-        onClose={() => setClaudeShareOpen(false)}
+        onClose={() => setAiShareOpen(false)}
       />
 
       <ConfirmDialog

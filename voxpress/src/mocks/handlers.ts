@@ -189,27 +189,17 @@ export async function handleRequest(method: Method, rawPath: string, body?: unkn
     return delay(page(items.slice(0, limit), null, total));
   }
 
-  if (method === 'POST' && path === '/api/articles/share/claude') {
-    const ids = ((body as { article_ids?: string[] } | undefined)?.article_ids ?? []).filter(Boolean);
-    const matched = ids
-      .map((id) => articleDetails[id])
-      .filter((article): article is ArticleDetail => Boolean(article));
-    const shareId = Math.random().toString(36).slice(2, 10);
-    return delay({
-      share_id: shareId,
-      file_name: `speechfolio-source-pack-demo-${shareId}.md`,
-      article_count: matched.length,
-      download_url: `/api/articles/share/s/${shareId}`,
-      writeback_url: `/api/articles/share/s/${shareId}/writeback`,
-      local_file_path: `/tmp/voxpress/shares/${shareId}.md`,
-      created_at: new Date().toISOString(),
-      articles: matched.map((article) => ({
-        id: article.id,
-        title: article.title,
-        creator_name: article.source.creator_snapshot.name,
-      })),
-      missing_ids: ids.filter((id) => !articleDetails[id]),
-    });
+  if (method === 'POST' && path === '/api/articles/share/preview') {
+    const ids = (body as { article_ids: string[] }).article_ids;
+    const markdown = ids.map((id) => {
+      const article = articleDetails[id];
+      if (!article) throw apiError('not_found', '文章不存在', 404);
+      return `# ${article.title}\n\n${article.content_md}`;
+    }).join('\n\n---\n\n');
+    return delay({ markdown, fingerprint: 'demo' });
+  }
+  if (method === 'POST' && path === '/api/articles/share/link') {
+    throw apiError('unavailable', '演示模式下请直接复制文稿', 400);
   }
 
   const articleMatch = match(path, /^\/api\/articles\/([\w-]+)$/);

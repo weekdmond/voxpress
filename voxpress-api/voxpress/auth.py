@@ -62,6 +62,19 @@ sessions = Table(
     Column("last_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
 )
+read_grants = Table(
+    "auth_read_grants",
+    control_metadata,
+    Column("token_hash", Text, primary_key=True),
+    Column(
+        "session_hash",
+        Text,
+        ForeignKey("public.auth_sessions.token_hash", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    ),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+)
 login_limits = Table(
     "auth_login_limits",
     control_metadata,
@@ -369,6 +382,7 @@ async def finish_audit(event_id, status: int, actor_id=None):
 
 async def prune_auth_history():
     async with engine.begin() as conn:
+        await conn.execute(delete(read_grants).where(read_grants.c.expires_at <= now()))
         await conn.execute(delete(sessions).where(sessions.c.expires_at < now()))
         await conn.execute(
             delete(login_limits).where(login_limits.c.created_at < now() - timedelta(days=2))

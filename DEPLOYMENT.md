@@ -504,6 +504,15 @@ server {
 
     client_max_body_size 20M;
 
+    # 只读链接的查询参数含短期凭证，不记录完整请求，不缓存。
+    location = /api/articles/share/read {
+        access_log off;
+        proxy_cache off;
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # 普通 API
     location /api/ {
         proxy_pass http://127.0.0.1:8787;
@@ -571,6 +580,8 @@ certbot --nginx -d voxpress.yourdomain.com --agree-tos -m you@example.com --redi
 - `/etc/letsencrypt/` 目录可能不存在，正常
 - `server_name` 保留 `_`（catch-all）+ 当前域名/EIP 即可，**不要再往里塞历史 EIP**（线上现存 `43.98.200.159` `43.98.204.138` 是历史漂移残留，下次维护可清理）
 - 阿里云**安全组**要放行 SLB 后端互通到 8080，**不要直接对 0.0.0.0/0 开 8080**
+
+发布[限时阅读链接](docs/upgrades/2026-12-24-ai-reading.md)前，在实际的 8080 虚拟主机也添加上面的精确路径规则。SLB、CDN 和其他入口日志应对该路径关闭查询参数记录与缓存。自动部署脚本在迁移前调用 `ensure_control_schema()` 创建授权表，手动部署也需要执行。API 实例必须共享租户媒体根目录。
 
 升级或修改 nginx 配置时务必：
 

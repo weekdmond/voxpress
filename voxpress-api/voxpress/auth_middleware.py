@@ -8,6 +8,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from voxpress.auth import cookie_name, identify, start_audit, finish_audit
+from voxpress.article_reading import READ_PATH, read_with_grant
 from voxpress.config import settings
 from voxpress.tenancy import tenant_scope
 
@@ -40,6 +41,14 @@ class AuthenticationMiddleware:
         event_id = None
         status = 500
         try:
+            # This credential can only render one document. Never dispatch it to
+            # the application as a workspace session, even if a cookie is present.
+            if request.method in {"GET", "HEAD"} and scope["path"] == READ_PATH:
+                keys = request.query_params.getlist("key")
+                scope["query_string"] = b""
+                response = await read_with_grant(keys[0] if len(keys) == 1 else None)
+                response.headers["x-request-id"] = str(request_id)
+                return await response(scope, receive, send)
             # A public health probe must not depend on a configured account/session table.
             if request.cookies.get(cookie_name()):
                 identity = await identify(request.cookies.get(cookie_name()))
