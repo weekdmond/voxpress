@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from voxpress import __version__, article_reading
 from voxpress.config import settings
 from voxpress.errors import ApiError, api_error_handler
-from voxpress.auth_middleware import AuthenticationMiddleware
+from voxpress.auth_middleware import AuthenticationMiddleware, ReadLinkQueryMiddleware
 from voxpress.routers import auth
 from voxpress.routers import (
     articles,
@@ -43,6 +43,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(ReadLinkQueryMiddleware)
     app.add_exception_handler(ApiError, api_error_handler)
     app.include_router(auth.router)
     app.include_router(health.router)

@@ -147,3 +147,33 @@ async def test_preview_selection_order_and_no_partial_or_cross_tenant_reads(acco
     payload.pop("fingerprint")
     ids[:] = [str(first), str(accounts["ids"]["bob"][0])]
     assert (await a.post(f"{BASE}/preview", json=payload)).status_code == 404
+
+
+async def test_read_link_hidden_from_access_logs_even_on_denial_and_preflight(accounts):
+    link, _ = await issue(accounts)
+    seen = []
+
+    async def observed(scope, receive, send):
+        async def check_start(message):
+            if message["type"] == "http.response.start":
+                seen.append((scope["method"], scope["query_string"]))
+                assert "read_key" not in scope.get("state", {})
+            await send(message)
+
+        await accounts["app"](scope, receive, check_start)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=observed), base_url="https://testserver"
+    ) as client:
+        for method in ("GET", "HEAD", "POST", "DELETE", "OPTIONS"):
+            response = await client.request(
+                method,
+                link["url"],
+                headers={"origin": "https://testserver", "access-control-request-method": "GET"},
+            )
+            assert response.status_code == (401 if method in {"POST", "DELETE"} else 200)
+            assert seen[-1] == (method, b"")
+        await client.get(READ_PATH + "/?key=invalid")
+        assert seen[-1] == ("GET", b"")
+        await client.get("/api/health?test=1")
+        assert seen[-1] == ("GET", b"test=1")

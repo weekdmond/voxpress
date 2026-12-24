@@ -4,6 +4,7 @@ import logging
 import secrets
 from uuid import uuid4
 
+from starlette.datastructures import QueryParams
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -27,6 +28,23 @@ def failure(status, code, message):
     )
 
 
+class ReadLinkQueryMiddleware:
+    """Remove the link credential before CORS, audit and ASGI access logging."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].rstrip("/") == READ_PATH:
+            query = scope.get("query_string", b"")
+            scope["query_string"] = b""
+            if scope["path"] == READ_PATH and scope["method"] in {"GET", "HEAD"}:
+                keys = QueryParams(query).getlist("key")
+                if len(keys) == 1:
+                    scope.setdefault("state", {})["read_key"] = keys[0]
+        return await self.app(scope, receive, send)
+
+
 class AuthenticationMiddleware:
     def __init__(self, app):
         self.app = app
@@ -44,9 +62,7 @@ class AuthenticationMiddleware:
             # This credential can only render one document. Never dispatch it to
             # the application as a workspace session, even if a cookie is present.
             if request.method in {"GET", "HEAD"} and scope["path"] == READ_PATH:
-                keys = request.query_params.getlist("key")
-                scope["query_string"] = b""
-                response = await read_with_grant(keys[0] if len(keys) == 1 else None)
+                response = await read_with_grant(scope["state"].pop("read_key", None))
                 response.headers["x-request-id"] = str(request_id)
                 return await response(scope, receive, send)
             # A public health probe must not depend on a configured account/session table.
