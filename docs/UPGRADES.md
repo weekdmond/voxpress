@@ -48,6 +48,7 @@ Things that need product or engineering decisions later.
 
 ## Records
 
+- [2026-12-25 抖音视频详情读取](./upgrades/2026-12-25-douyin-detail.md)
 - [2026-12-25 自动转译恢复与运行监控](./upgrades/2026-12-25-auto-recovery-monitor.md)
 - [2026-12-24 让 AI 阅读当前文稿](./upgrades/2026-12-24-ai-reading.md)
 - [2026-12-21 千问 Audio 3.1 长音频转写](./upgrades/2026-12-21-audio-31.md)

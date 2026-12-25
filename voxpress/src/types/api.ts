@@ -378,6 +378,7 @@ export interface Settings {
         | 'browser_unavailable' | 'browser_busy' | 'cookie_format' | 'verification_required' | 'login_unconfirmed'
         | 'no_sample' | 'unavailable' | 'incomplete' | 'unknown';
       http_status: number | null;
+      denial?: 'signature' | 'page' | null;
       message: string;
     } | null;
     last_tested_at: ISO8601 | null;

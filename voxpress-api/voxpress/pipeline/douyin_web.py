@@ -17,6 +17,7 @@ SELF = "/aweme/v1/web/user/profile/self/"
 PROFILE = "/aweme/v1/web/user/profile/other/"
 POSTS = "/aweme/v1/web/aweme/post/"
 DETAIL = "/aweme/v1/web/aweme/detail/"
+MEDIA_FIELDS = "play_addr play_addr_h264 play_addr_265 download_addr"
 MAX_OUTPUT = 24 * 1024 * 1024
 READER_READY = b"ready\n"
 
@@ -68,7 +69,7 @@ def _endpoint(url: str, mode: str, target: str) -> str | None:
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc not in WEB_HOSTS:
         return None
-    params = parse_qs(parts.query)
+    params = parse_qs(parts.query, keep_blank_values=True)
     path = parts.path.rstrip("/") + "/"
     if mode == "check" and path == SELF:
         return "login"
@@ -99,11 +100,11 @@ def _item(row: dict, *, detail: bool) -> dict:
             row.get("author") or {},
             "uid sec_uid unique_id short_id nickname ip_location custom_verify enterprise_verify_reason follower_count total_favorited",
         )
-        item["video"].update(_select(video, "play_addr play_addr_h264 play_addr_265 download_addr"))
+        item["video"].update(_select(video, MEDIA_FIELDS))
     return item
 
 
-def _posts(payload: dict, owner: str) -> dict:
+def _posts(payload: dict, owner: str, detail_target: str | None = None) -> dict:
     out = {}
     for row in payload.get("aweme_list") or []:
         if not isinstance(row, dict) or (row.get("author") or {}).get("sec_uid") != owner:
@@ -116,7 +117,8 @@ def _posts(payload: dict, owner: str) -> dict:
             or row.get("image_post_info") is not None
         ):
             continue
-        out[key] = _item(row, detail=False)
+        # Never export playback URLs in a creator sync or for unrelated posts.
+        out[key] = _item(row, detail=key == detail_target)
     return out
 
 
@@ -125,10 +127,139 @@ def _issue(stage, reason, status=None):
 
 
 def _denied(stage, status):
-    reason = {401: "auth_required", 403: "access_denied", 408: "timeout", 429: "rate_limited", 504: "timeout"}.get(
-        status, "unavailable"
-    )
+    reason = {
+        401: "auth_required",
+        403: "access_denied",
+        408: "timeout",
+        429: "rate_limited",
+        504: "timeout",
+    }.get(status, "unavailable")
     return _issue(stage, reason, status)
+
+
+_DETAIL_SETTLE_SECONDS = 3.0
+
+
+async def _detail_denial(response) -> dict:
+    # Error bodies may include request parameters. Only return known signals.
+    issue = _denied("detail", 403)
+    headers = response.headers
+    if headers.get("content-type", "").split(";")[0].strip().lower() != "text/plain":
+        return issue
+    try:
+        if int(headers.get("content-length", "0")) > 1024:
+            return issue
+        body = (await asyncio.wait_for(response.body(), timeout=0.5))[:512].lower()
+    except (Error, TimeoutError, ValueError):
+        return issue
+    if b"sign invalid" in body:
+        issue["denial"] = "signature"
+    elif b"uifid not found" in body:
+        issue["reason"] = "client_unrecognized"
+    return issue
+
+
+def _usable_detail(item, target: str) -> dict | None:
+    if not isinstance(item, dict) or str(item.get("aweme_id")) != target:
+        return None
+    video = item.get("video")
+    if not isinstance(video, dict) or not isinstance(item.get("author", {}), dict):
+        return None
+    for key in MEDIA_FIELDS.split():
+        block = video.get(key)
+        urls = block.get("url_list") if isinstance(block, dict) else None
+        if isinstance(urls, list) and any(isinstance(url, str) and url for url in urls):
+            return _item(item, detail=True)
+    return None
+
+
+async def _detail_item(response, target: str) -> dict | None:
+    if response.status != 200:
+        return None
+    try:
+        payload = await response.json()
+    except (Error, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("status_code") != 0:
+        return None
+    return _usable_detail(payload.get("aweme_detail"), target)
+
+
+async def _read_detail(page, target: str) -> dict:
+    """Accept only the site's own matching GETs already in flight on rejection."""
+    pending = {}
+    replies = asyncio.Queue(maxsize=20)
+    sealed = False
+    refusal = None
+
+    def started(request):
+        if sealed or len(pending) + replies.qsize() >= replies.maxsize or request.method != "GET":
+            return
+        if _endpoint(request.url, "video", target) == "detail":
+            pending[id(request)] = request
+
+    def received(response):
+        nonlocal sealed, refusal
+        if pending.pop(id(response.request), None) is None:
+            return
+        # Close admission here, even if goto() hasn't returned to the caller.
+        if response.status >= 400:
+            sealed = True
+        # A slow JSON body must not hide a login, throttle or access refusal.
+        if response.status in (401, 429) or (response.status == 403 and refusal is None):
+            refusal = response
+        replies.put_nowait(response)
+
+    def failed(request):
+        if pending.pop(id(request), None) is not None:
+            replies.put_nowait(None)
+
+    page.on("request", started)
+    page.on("response", received)
+    page.on("requestfailed", failed)
+    try:
+        document = await page.goto(f"{BASE}/video/{target}", wait_until="commit", timeout=15000)
+        if document and document.status >= 400:
+            issue = _denied("detail", document.status)
+            if document.status == 403:
+                issue["denial"] = "page"
+            return {"issue": issue}
+
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + 20
+        issue = None
+        try:
+            while issue is None or pending or not replies.empty():
+                async with asyncio.timeout_at(deadline):
+                    response = await replies.get()
+                    if refusal and refusal.status in (401, 429):
+                        break
+                    if response is None:
+                        issue = issue or _issue("detail", "network")
+                    elif response.status >= 400:
+                        issue = issue or _denied("detail", response.status)
+                    else:
+                        item = await _detail_item(response, target)
+                        if refusal and refusal.status in (401, 429):
+                            break
+                        if item:
+                            return {"aweme_detail": item}
+                        issue = issue or _issue("detail", "incomplete")
+                sealed = True
+                deadline = min(deadline, clock() + _DETAIL_SETTLE_SECONDS)
+        except TimeoutError:
+            if not refusal and not issue:
+                raise
+        if refusal:
+            if refusal.status == 403:
+                issue = await _detail_denial(refusal)
+            else:
+                issue = _denied("detail", refusal.status)
+        return {"issue": issue}
+    finally:
+        page.remove_listener("request", started)
+        page.remove_listener("response", received)
+        page.remove_listener("requestfailed", failed)
 
 
 async def _scroll(page):
@@ -147,7 +278,9 @@ async def _scroll(page):
     )
 
 
-async def _read(page, mode: str, target: str, limit: int | None) -> dict:
+async def _read(
+    page, mode: str, target: str, limit: int | None, *, detail_target: str | None = None
+) -> dict:
     responses = asyncio.Queue(maxsize=20)
 
     def receive(response):
@@ -162,8 +295,6 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
         if stage and request.method == "GET" and request.failure != "net::ERR_ABORTED":
             failed_requests.add(stage)
 
-    page.on("requestfailed", failed)
-    page.on("response", receive)
     logged_in = mode != "check"
     user = None
     videos = {}
@@ -174,10 +305,13 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
     stage = "detail" if mode == "video" else "profile"
     issue = None
     try:
-        route = "video" if mode == "video" else "user"
-        response = await page.goto(f"{BASE}/{route}/{target}", wait_until="commit", timeout=15000)
+        if mode == "video":
+            return await _read_detail(page, target)
+        page.on("requestfailed", failed)
+        page.on("response", receive)
+        response = await page.goto(f"{BASE}/user/{target}", wait_until="commit", timeout=15000)
         if response and response.status >= 400:
-            responses.put_nowait((stage, response))
+            return {"issue": _denied(stage, response.status)}
         deadline = time.monotonic() + 20
         stop_at = time.monotonic() + (435 if limit is None else 24)
         while True:
@@ -205,12 +339,6 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
                 break
             payload = await asyncio.wait_for(response.json(), remaining)
             if not isinstance(payload, dict) or payload.get("status_code") != 0:
-                issue = _issue(stage, "incomplete")
-                break
-            if stage == "detail":
-                detail = payload.get("aweme_detail") or {}
-                if str(detail.get("aweme_id")) == target and detail.get("video"):
-                    return {"aweme_detail": _item(detail, detail=True)}
                 issue = _issue(stage, "incomplete")
                 break
             if stage == "login":
@@ -241,7 +369,7 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
                     issue = _issue(stage, "incomplete")
                     break
                 awaiting_scroll = False
-                batch = _posts(payload, target)
+                batch = _posts(payload, target, detail_target)
                 videos.update(batch)
                 more = bool(payload["has_more"])
                 if more and (limit is None or len(videos) < limit):
@@ -278,34 +406,60 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
         issue = _issue(stage, "network" if "net::ERR_" in str(exc) else "incomplete")
     except (ValueError, KeyError, TypeError, AttributeError):
         issue = _issue(stage, "incomplete")
+    finally:
+        if mode != "video":
+            page.remove_listener("requestfailed", failed)
+            page.remove_listener("response", receive)
     return {"user": user, "aweme_list": list(videos.values()), "has_more": more, "issue": issue}
 
 
-async def _check(context, target: str) -> dict:
-    # Keep the site's first-party browser state for the entire check. No
-    # fallback to a stale database URL or to a different creator's feed.
-    page = await context.new_page()
-    listing = await _read(page, "check", target, 1)
+async def _creator_video(page, owner: str, video_id: str | None = None) -> dict:
+    """Read a known work or probe the latest work for a Cookie check."""
+    listing = await _read(page, "check", owner, 1, detail_target=video_id)
     if listing.get("issue"):
         return {"issue": listing["issue"]}
-    if not listing["aweme_list"]:
-        return {"issue": _issue("posts", "no_sample")}
-    sample = max(listing["aweme_list"], key=lambda v: int(v.get("create_time") or 0))
-    await page.close()
-    detail = await _read(await context.new_page(), "video", sample["aweme_id"], 1)
+    if video_id is None:
+        # The settings check must still exercise the real detail page.
+        if not listing["aweme_list"]:
+            return {"issue": _issue("posts", "no_sample")}
+        sample = max(listing["aweme_list"], key=lambda v: int(v.get("create_time") or 0))
+        video_id = sample["aweme_id"]
+    else:
+        for row in listing["aweme_list"]:
+            # Do not overwrite a synced work with a partial preview card.
+            if (
+                str(row.get("aweme_id")) == video_id
+                and (row.get("author") or {}).get("sec_uid") == owner
+                and row.get("create_time")
+                and (row.get("duration") or row["video"].get("duration"))
+                and isinstance(row.get("statistics"), dict)
+            ):
+                row["author"] = {**row["author"], **listing["user"]}
+                if item := _usable_detail(row, video_id):
+                    return {"aweme_detail": item}
+    # Older works may no longer be on the first page. A failed lookup above
+    # always stops the read. Never make a second navigation after a refusal.
+    detail = await _read(page, "video", video_id, 1)
     if detail.get("issue"):
         return detail
     author = detail["aweme_detail"].get("author") or {}
-    if author.get("sec_uid") != target:
+    if author.get("sec_uid") != owner:
         return {"issue": _issue("detail", "incomplete")}
     return {"user": listing["user"], **detail}
 
 
 async def browse(request: dict, *, isolated: bool = False) -> dict:
     mode, target = request["mode"], request["target"]
+    owner = request.get("owner")
     stage = "detail" if mode == "video" else "profile"
     if mode not in ("user", "check", "video") or not re.fullmatch(
         r"[0-9]{1,30}" if mode == "video" else r"[a-zA-Z0-9_-]{1,160}", target
+    ):
+        return {"issue": _issue(stage, "incomplete")}
+    if owner is not None and (
+        mode != "video"
+        or not isinstance(owner, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", owner)
     ):
         return {"issue": _issue(stage, "incomplete")}
     cookies = browser_cookies(request["cookie"])
@@ -317,16 +471,17 @@ async def browse(request: dict, *, isolated: bool = False) -> dict:
             try:
                 context = await browser.new_context(accept_downloads=False)
                 await context.add_cookies(cookies)
-                # Start a first-party session before navigating to a deep link.
-                home = await context.new_page()
+                # Let the site finish loading. Keep tab-scoped browser state
+                # for subsequent navigations within this single read only.
+                page = await context.new_page()
                 stage = "login"
-                response = await home.goto(BASE + "/", wait_until="domcontentloaded", timeout=12000)
+                response = await page.goto(BASE + "/", wait_until="load", timeout=20000)
                 if response and response.status >= 400:
                     return {"issue": _denied("login", response.status)}
-                await home.close()
                 if mode == "check":
-                    return await _check(context, target)
-                page = await context.new_page()
+                    return await _creator_video(page, target)
+                if owner is not None:
+                    return await _creator_video(page, owner, target)
                 return await _read(page, mode, target, request["limit"])
             finally:
                 await browser.close()

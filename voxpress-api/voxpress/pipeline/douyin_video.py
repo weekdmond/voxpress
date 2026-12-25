@@ -72,12 +72,13 @@ async def _probe_detail_media(detail: Any, video_id: str) -> str:
 
 
 class DouyinWebExtractor(Extractor):
-    def __init__(self, cookie_text: str | None = None) -> None:
+    def __init__(self, cookie_text: str | None = None, *, owner: str | None = None) -> None:
         self.cookie_text = cookie_text
+        self.owner = owner
 
     async def extract(self, url: str) -> ExtractorResult:
         video_id, canonical_url = await _resolve_video_identity(url)
-        detail = await _fetch_video_detail(video_id, self.cookie_text)
+        detail = await _fetch_video_detail(video_id, self.cookie_text, owner=self.owner)
         aweme = _aweme_from_detail(detail)
         media_urls = _candidate_media_urls(detail, aweme)
         if not media_urls:
@@ -125,13 +126,18 @@ async def _resolve_video_identity(url: str) -> tuple[str, str]:
     )
 
 
-async def _fetch_video_detail(video_id: str, cookie_text: str | None) -> Any:
+async def _fetch_video_detail(
+    video_id: str, cookie_text: str | None, *, owner: str | None = None
+) -> Any:
     if not cookie_text or not cookie_text.strip():
         raise RuntimeError("尚未导入抖音 Cookie，请先在设置页上传 cookies.txt。")
 
     if settings.douyin_client == "browser":
-        detail = await read_page("video", video_id, cookie_text)
-        if str(_aweme_from_detail(detail).get("aweme_id")) != video_id:
+        detail = await read_page("video", video_id, cookie_text, owner=owner)
+        item = _aweme_from_detail(detail)
+        if str(item.get("aweme_id")) != video_id or (
+            owner and (item.get("author") or {}).get("sec_uid") != owner
+        ):
             raise ScrapeError(DouyinIssue(stage="detail", reason="incomplete"))
         return detail
 

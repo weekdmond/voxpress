@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import httpx
@@ -12,7 +12,8 @@ import pytest
 
 from voxpress import creator_sync
 from voxpress.config import settings
-from voxpress.douyin_access import ScrapeError
+from voxpress.douyin_access import DouyinIssue, ScrapeError
+from voxpress.failures import TRANSIENT_DOWNLOAD, douyin_category
 from voxpress.pipeline import douyin_client, douyin_scraper, douyin_video
 from voxpress.pipeline import douyin_web as web
 from voxpress.tenancy import Tenant, tenant_scope
@@ -58,10 +59,12 @@ def work(number, **fields):
 
 
 def reply(path, *, host="www.douyin.com", status=200, query="sec_user_id=alice", **payload):
+    url = f"https://{host}{path}?{query}"
     return SimpleNamespace(
-        url=f"https://{host}{path}?{query}",
-        request=SimpleNamespace(method="GET"),
+        url=url,
+        request=SimpleNamespace(method="GET", url=url),
         status=status,
+        headers={},
         json=AsyncMock(return_value={"status_code": 0, **payload}),
     )
 
@@ -69,20 +72,33 @@ def reply(path, *, host="www.douyin.com", status=200, query="sec_user_id=alice",
 class Page:
     def __init__(self, *responses):
         self.responses = responses
+        self.detail_responses = ()
+        self.visits = []
+
+    events = {"request": "requested", "requestfailed": "failed", "response": "respond"}
 
     def on(self, event, handler):
-        if event == "requestfailed":
-            self.failed = handler
-            return
-        assert event == "response"
-        self.respond = handler
+        key = self.events[event]
+        assert not hasattr(self, key)
+        setattr(self, key, handler)
+
+    def remove_listener(self, event, handler):
+        key = self.events[event]
+        assert getattr(self, key) is handler
+        delattr(self, key)
 
     async def goto(self, url, **kwargs):
-        for item in self.responses:
+        self.visits.append((url, kwargs["wait_until"]))
+        if url == web.BASE + "/":
+            return SimpleNamespace(status=200)
+        responses = (
+            self.detail_responses if "/video/" in url and self.detail_responses else self.responses
+        )
+        for item in responses:
+            if hasattr(self, "requested"):
+                self.requested(item.request)
+        for item in responses:
             self.respond(item)
-
-    async def close(self):
-        pass
 
 
 def listing(*extra):
@@ -136,23 +152,44 @@ async def test_native_denials_stop_and_keep_partial_page(status, reason):
 
 
 async def test_check_same_session_uses_latest_and_requires_exact_author_and_id():
-    first = listing(reply(web.POSTS, has_more=1, aweme_list=[work(1), work(2)]))
     for item, ok in [
         (work(2), True),
         (work(2, author={"sec_uid": "bob"}), False),
         (work(1), False),
     ]:
-        second = Page(reply(web.DETAIL, query="aweme_id=2", aweme_detail=item))
-        context = SimpleNamespace(new_page=AsyncMock(side_effect=[first, second]))
-        result = await web._check(context, "alice")
+        first = listing(reply(web.POSTS, has_more=1, aweme_list=[work(1), work(2)]))
+        first.detail_responses = (reply(web.DETAIL, query="aweme_id=2", aweme_detail=item),)
+        result = await web._creator_video(first, "alice")
         if ok:
             assert result["aweme_detail"]["aweme_id"] == "2"
         else:
             assert result["issue"]["stage"] == "detail"
     empty = listing(reply(web.POSTS, has_more=0, aweme_list=[]))
-    context = SimpleNamespace(new_page=AsyncMock(return_value=empty))
-    assert (await web._check(context, "alice"))["issue"]["reason"] == "no_sample"
+    assert (await web._creator_video(empty, "alice"))["issue"]["reason"] == "no_sample"
+    assert len(empty.visits) == 1
+
+
+async def test_check_loads_home_and_keeps_one_tab(monkeypatch):
+    page = listing(reply(web.POSTS, has_more=0, aweme_list=[work(2)]))
+    page.detail_responses = (detail_reply(),)
+    context = AsyncMock()
+    context.new_page.return_value = page
+    browser = AsyncMock()
+    browser.new_context.return_value = context
+    playwright = MagicMock()
+    playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(
+        return_value=browser
+    )
+    monkeypatch.setattr(web, "async_playwright", playwright)
+    result = await web.browse(dict(mode="check", target="alice", limit=1, cookie=COOKIE))
+    assert result["aweme_detail"]["aweme_id"] == "2"
+    assert page.visits == [
+        (web.BASE + "/", "load"),
+        (web.BASE + "/user/alice", "commit"),
+        (web.BASE + "/video/2", "commit"),
+    ]
     context.new_page.assert_awaited_once()
+    browser.close.assert_awaited_once()
 
 
 async def test_reader_requires_tenant_and_bounds_socket_failure(monkeypatch, tmp_path):
@@ -340,7 +377,7 @@ async def test_public_content_does_not_prove_login():
         reply(web.POSTS, has_more=0, aweme_list=[work(1)]),
         reply(web.SELF, user={"uid": "0", "nickname": "guest"}),
     )
-    result = await web._check(SimpleNamespace(new_page=AsyncMock(return_value=page)), "alice")
+    result = await web._creator_video(page, "alice")
     assert result["issue"]["reason"] == "login_unconfirmed"
     assert result["issue"]["stage"] == "login"
     assert "guest" not in json.dumps(result)
@@ -352,3 +389,193 @@ async def test_repeated_cursor_stops_without_claiming_complete():
     assert len(result["aweme_list"]) == 1
     assert result["issue"]["reason"] == "incomplete"
     assert result["has_more"]
+
+
+def detail_reply(status=200, *, target=2, **fields):
+    return reply(
+        web.DETAIL, status=status, query=f"aweme_id={target}", aweme_detail=work(target), **fields
+    )
+
+
+async def test_video_accepts_valid_parallel_detail_without_another_navigation():
+    # The website can start several matching GETs in one document.
+    denied = detail_reply(403, host="www-hj.douyin.com")
+    success = detail_reply()
+    page = Page(denied, detail_reply(403), success)
+    page.goto = AsyncMock(wraps=page.goto)
+    result = await web._read(page, "video", "2", 1)
+    assert result.get("aweme_detail", {}).get("aweme_id") == "2"
+    page.goto.assert_awaited_once()
+    denied.json.assert_not_awaited()
+
+
+@pytest.mark.parametrize("terminal", [401, 429])
+async def test_video_does_not_ignore_auth_or_throttle(terminal):
+    success = detail_reply()
+    page = Page(detail_reply(403), detail_reply(terminal), success)
+    result = await web._read(page, "video", "2", 1)
+    assert result["issue"]["http_status"] == terminal
+    success.json.assert_not_awaited()
+
+
+async def test_video_unrelated_success_cannot_clear_denial():
+    foreign = detail_reply(host="www.douyin.com.example.test")
+    different = detail_reply(target=3)
+    page = Page(foreign, different, detail_reply(403), detail_reply(403))
+    result = await web._read(page, "video", "2", 1)
+    assert result["issue"] == web._denied("detail", 403)
+    foreign.json.assert_not_awaited()
+    different.json.assert_not_awaited()
+
+
+def signed_denial():
+    denied = detail_reply(403)
+    denied.headers = {"content-type": "text/plain; charset=utf-8"}
+    denied.body = AsyncMock(return_value=b"PRIVATE token, Sign Invalid")
+    return denied
+
+
+async def test_signature_failure_is_safe_and_not_retryable():
+    result = await web._read(
+        Page(signed_denial(), signed_denial(), signed_denial()), "video", "2", 1
+    )
+    issue = DouyinIssue.model_validate(result["issue"])
+    assert issue.reason == "access_denied" and issue.denial == "signature"
+    assert issue.http_status == 403 and "签名校验" in issue.message
+    assert "PRIVATE" not in json.dumps(result) and "PRIVATE" not in issue.model_dump_json()
+    assert douyin_category(issue) == "denied" and "denied" not in TRANSIENT_DOWNLOAD
+
+
+async def test_signature_failure_in_cookie_test_is_not_expiry(accounts, monkeypatch):
+    client = accounts["a"]
+    response = await client.post("/api/cookie", files={"file": ("c.txt", COOKIE, "text/plain")})
+    assert response.status_code == 200
+    output = await web._read(Page(signed_denial()), "video", "2", 1)
+    monkeypatch.setattr(douyin_client, "_request", AsyncMock(return_value=output))
+    response = await client.post("/api/cookie/test")
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "douyin_access_denied"
+    saved = (await client.get("/api/settings")).json()["cookie"]
+    assert saved["status"] == "unverified" and saved["issue"]["denial"] == "signature"
+    assert "签名校验" in saved["issue"]["message"]
+    assert "PRIVATE" not in str(saved) and "PRIVATE" not in response.text
+
+
+async def test_rejected_document_stops_even_with_matching_response():
+    page = Page()
+    success = detail_reply()
+
+    async def goto(*args, **kwargs):
+        page.requested(success.request)
+        page.respond(success)
+        return SimpleNamespace(status=403)
+
+    page.goto = goto
+    result = await web._read(page, "video", "2", 1)
+    assert result["issue"]["denial"] == "page"
+    assert result["issue"]["http_status"] == 403
+    success.json.assert_not_awaited()
+
+
+async def test_late_new_request_is_ignored_and_hung_sibling_cannot_hide_403(monkeypatch):
+    page = Page()
+    denied, hung, late = signed_denial(), detail_reply(), detail_reply()
+
+    async def goto(*args, **kwargs):
+        page.requested(denied.request)
+        page.requested(hung.request)
+        page.respond(denied)
+        page.requested(late.request)
+        page.respond(late)
+
+    page.goto = goto
+    monkeypatch.setattr(web, "_DETAIL_SETTLE_SECONDS", 0.01)
+    result = await asyncio.wait_for(web._read(page, "video", "2", 1), 1)
+    assert result["issue"]["denial"] == "signature"
+    late.json.assert_not_awaited()
+
+
+async def test_incomplete_parallel_success_does_not_clear_denial():
+    missing = reply(web.DETAIL, query="aweme_id=2", aweme_detail=work(2, video={"duration": 12}))
+    wrong = reply(web.DETAIL, query="aweme_id=2", aweme_detail=work(3))
+    duplicate = reply(web.DETAIL, query="aweme_id=2&aweme_id=", aweme_detail=work(2))
+    page = Page(signed_denial(), missing, wrong, duplicate)
+    result = await web._read(page, "video", "2", 1)
+    assert result["issue"]["denial"] == "signature"
+    duplicate.json.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad_body", [web.Error("private"), TimeoutError()])
+async def test_unreadable_denial_body_keeps_the_original_status(bad_body):
+    denied = signed_denial()
+    denied.body.side_effect = bad_body
+    result = await web._read(Page(denied), "video", "2", 1)
+    assert result["issue"] == web._denied("detail", 403)
+
+
+async def test_known_video_uses_only_fresh_matching_work_without_extra_navigation():
+    posts = [work(3), work(2, statistics={"digg_count": 12}), work(1)]
+    page = listing(reply(web.POSTS, has_more=1, aweme_list=posts))
+    result = await web._creator_video(page, "alice", "2")
+    assert page.visits == [(web.BASE + "/user/alice", "commit")]
+    assert result == {
+        "aweme_detail": {**posts[1], "author": {"sec_uid": "alice", "nickname": "Alice"}}
+    }
+    assert "private account" not in json.dumps(result)
+    assert MEDIA not in json.dumps(web._posts({"aweme_list": posts}, "alice"))
+
+
+@pytest.mark.parametrize("rejection", [401, 403, 429])
+async def test_creator_denial_never_navigates_to_video(rejection):
+    page = listing(reply(web.POSTS, status=rejection))
+    page.detail_responses = (detail_reply(),)
+    result = await web._creator_video(page, "alice", "2")
+    assert result["issue"]["http_status"] == rejection
+    assert len(page.visits) == 1
+
+
+async def test_creator_work_requires_confirmed_login_even_with_playback():
+    page = Page(
+        reply(web.PROFILE, user=USER),
+        reply(web.POSTS, has_more=1, aweme_list=[work(2, statistics={})]),
+        reply(web.SELF, user={"uid": "0", "nickname": "guest"}),
+    )
+    result = await web._creator_video(page, "alice", "2")
+    assert result["issue"]["reason"] == "login_unconfirmed"
+    assert "aweme_detail" not in result and MEDIA not in json.dumps(result)
+    assert len(page.visits) == 1
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        work(3, statistics={}),
+        work(2, video={"duration": 100}, statistics={}),
+        work(2, author={"sec_uid": "bob"}, statistics={}),
+        work(2, create_time=None, statistics={}),
+    ],
+)
+async def test_older_or_partial_work_reads_only_its_own_detail_once(row):
+    page = listing(reply(web.POSTS, has_more=0, aweme_list=[work(1), row]))
+    page.detail_responses = (signed_denial(),)
+    result = await web._creator_video(page, "alice", "2")
+    assert result["issue"]["denial"] == "signature"
+    assert [url for url, _ in page.visits] == [web.BASE + "/user/alice", web.BASE + "/video/2"]
+
+
+async def test_video_request_checks_owner_outside_the_browser(monkeypatch):
+    reader = AsyncMock(return_value={"aweme_detail": work(2, author={"sec_uid": "bob"})})
+    monkeypatch.setattr(douyin_client, "_request", reader)
+    with tenant_scope(Tenant(uuid4(), "alice")), pytest.raises(ScrapeError) as exc:
+        await douyin_video._fetch_video_detail("2", COOKIE, owner="alice")
+    assert exc.value.issue.reason == "incomplete"
+    reader.assert_awaited_once_with(
+        dict(mode="video", target="2", cookie=COOKIE, limit=1, owner="alice")
+    )
+
+
+async def test_malformed_creator_is_rejected_before_launch():
+    result = await web.browse(
+        dict(mode="video", target="2", owner="alice/../bob", limit=1, cookie=COOKIE)
+    )
+    assert result["issue"]["reason"] == "incomplete"

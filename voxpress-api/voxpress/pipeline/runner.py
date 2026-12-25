@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -117,7 +118,29 @@ class TaskRunner:
 
         cookie_row = await self._load_settings_entry("cookie")
         cookie_text = (cookie_row or {}).get("text") if cookie_row else None
-        return DouyinWebExtractor(cookie_text=cookie_text)
+        owner = await self._douyin_owner(task) if app_settings.douyin_client == "browser" else None
+        return DouyinWebExtractor(cookie_text=cookie_text, owner=owner)
+
+    async def _douyin_owner(self, task: Task) -> str | None:
+        # A pasted link can also be a known work. Trust only an exact match
+        # against the current tenant's catalog and any IDs on the task.
+        match = re.fullmatch(r"https://www\.douyin\.com/video/([0-9]{1,30})", task.source_url)
+        if not match or (task.video_id and task.video_id != match[1]):
+            return None
+        query = (
+            select(Creator.external_id)
+            .join(Video, Video.creator_id == Creator.id)
+            .where(
+                Creator.platform == "douyin",
+                Creator.processing_stopped_at.is_(None),
+                Video.id == match[1],
+                Video.source_url == task.source_url,
+            )
+        )
+        if task.creator_id is not None:
+            query = query.where(Creator.id == task.creator_id)
+        async with session_scope() as s:
+            return await s.scalar(query)
 
     async def _task_platform(self, task: Task) -> str:
         if task.creator_id:

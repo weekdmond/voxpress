@@ -39,6 +39,7 @@ class DouyinIssue(BaseModel):
         "unknown",
     ]
     http_status: int | None = None
+    denial: Literal["signature", "page"] | None = None
 
     @computed_field
     @property
@@ -60,6 +61,10 @@ class DouyinIssue(BaseModel):
         if self.reason == "client_unrecognized":
             return f"抖音拒绝访问{target}{code}，未识别客户端标识 uifid。请保留当前文件，无需重复上传。"
         if self.reason == "access_denied":
+            if self.denial == "signature":
+                return f"抖音拒绝访问{target}{code}，网页请求未通过签名校验。请稍后重试，无需重复上传 Cookie。"
+            if self.denial == "page":
+                return f"抖音拒绝打开视频页面{code}，尚未请求视频详情。请稍后重试。"
             return f"抖音拒绝访问{target}{code}。请稍后重试，若持续出现，请检查服务器到抖音的访问情况。"
         if self.reason == "rate_limited":
             return f"读取{target}时触发抖音限流{code}。请稍后再试，避免连续测试。"

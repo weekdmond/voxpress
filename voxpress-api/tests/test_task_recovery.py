@@ -99,6 +99,7 @@ async def test_browser_queue_and_network_are_distinct(monkeypatch):
         assert caught.value.issue.reason == "browser_busy"
     page = AsyncMock()
     page.on = lambda *args: None
+    page.remove_listener = lambda *args: None
     page.goto.side_effect = douyin_web.Error("net::ERR_CONNECTION_RESET private")
     result = await douyin_web._read(page, "user", "alice", 1)
     assert result["issue"]["reason"] == "network" and "private" not in str(result)
@@ -356,3 +357,22 @@ async def test_douyin_restriction_does_not_stop_youtube(accounts, monkeypatch):
     }
     assert summary.result()["platforms"]["youtube"]["refreshed"] == 1
     assert summary.result()["failures"][0]["category"] == "verification"
+
+
+async def test_douyin_extraction_owner_requires_the_same_tenant_and_video(accounts, monkeypatch):
+    monkeypatch.setattr(settings, "pipeline", "real")
+    monkeypatch.setattr(settings, "douyin_client", "browser")
+    url = "https://www.douyin.com/video/42"
+    task = Task(source_url=url, video_id="42", creator_id=1)
+    with tenant_scope(accounts["alice"]):
+        async with session_scope() as s:
+            s.add(Video(id="42", creator_id=1, title="Example", duration_sec=3, source_url=url))
+        assert (await worker.runner._extractor_for_task(task)).owner == "same-platform-id"
+        manual = Task(source_url=url)
+        assert (await worker.runner._extractor_for_task(manual)).owner == "same-platform-id"
+        mismatched = Task(source_url=url, video_id="42", creator_id=2)
+        assert (await worker.runner._extractor_for_task(mismatched)).owner is None
+        other = Task(source_url=url, video_id="41", creator_id=1)
+        assert (await worker.runner._extractor_for_task(other)).owner is None
+    with tenant_scope(accounts["bob"]):
+        assert (await worker.runner._extractor_for_task(task)).owner is None

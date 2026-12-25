@@ -53,12 +53,18 @@ async def _request(payload: dict) -> dict:
     raise ScrapeError(DouyinIssue(stage=stage, reason="browser_busy"))
 
 
-async def read_page(mode: str, target: str, cookie: str, limit: int | None = 1) -> dict:
+async def read_page(
+    mode: str, target: str, cookie: str, limit: int | None = 1, *, owner: str | None = None
+) -> dict:
     require_tenant()
     stage = "detail" if mode == "video" else "profile"
-    # The home page, deep link and response may take up to 12 + 15 + 24 s,
-    # before browser startup and the socket handshake.
-    timeout = 480 if limit is None else 65
+    # A creator-linked read may visit both a profile and a video in one tab.
+    timeout = 110 if mode == "check" or owner else 75
+    if limit is None:
+        timeout = 480
+    request = dict(mode=mode, target=target, cookie=cookie, limit=limit)
+    if owner is not None:
+        request["owner"] = owner
     try:
         try:
             await asyncio.wait_for(_slots.acquire(), _QUEUE_TIMEOUT)
@@ -66,7 +72,7 @@ async def read_page(mode: str, target: str, cookie: str, limit: int | None = 1) 
             raise ScrapeError(DouyinIssue(stage=stage, reason="browser_busy")) from None
         try:
             async with asyncio.timeout(timeout):
-                payload = await _request(dict(mode=mode, target=target, cookie=cookie, limit=limit))
+                payload = await _request(request)
         finally:
             _slots.release()
         if not isinstance(payload, dict):
