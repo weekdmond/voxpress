@@ -91,6 +91,8 @@ class AuthenticationMiddleware:
                 headers.extend(
                     [(b"cache-control", b"no-store"), (b"x-request-id", str(request_id).encode())]
                 )
+                if scope["path"] == "/api/articles" or scope["path"].startswith("/api/articles/"):
+                    headers.append((b"x-robots-tag", b"noindex, nofollow, nosnippet, noarchive"))
                 message = {**message, "headers": headers}
             await send(message)
 

@@ -37,6 +37,22 @@ async def issue(accounts, owner="alice"):
     return res.json(), payload
 
 
+async def test_article_responses_exclude_search_results_even_with_a_valid_session(accounts):
+    article_id = accounts["ids"]["alice"][0]
+    async with anonymous(accounts) as visitor:
+        for path in (
+            "/api/articles",
+            f"/api/articles/{article_id}",
+            f"/api/articles/{article_id}/export.md",
+        ):
+            for client, expected in [(visitor, 401), (accounts["a"], 200)]:
+                result = await client.get(path)
+                assert result.status_code == expected
+                assert "no-store" in result.headers["cache-control"]
+                rules = {rule.strip() for rule in result.headers["x-robots-tag"].split(",")}
+                assert {"noindex", "nosnippet"} <= rules
+
+
 async def test_scoped_read_does_not_grant_session_or_writeback(accounts):
     a, b = accounts["a"], accounts["b"]
     share, payload = await issue(accounts)

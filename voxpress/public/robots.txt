@@ -1,0 +1,3 @@
+# Crawlers need to read the noindex directive in the workspace HTML.
+User-agent: *
+Disallow:

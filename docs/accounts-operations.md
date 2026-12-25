@@ -12,6 +12,14 @@ PostgreSQL 的 `public` 只放账号、会话、限时阅读授权、登录限�
 
 只读凭证最长有效 1 小时，创建会话失效时一并失效。阅读请求不会延长账号会话。持有者可以复制文稿，撤销链接无法收回已复制的内容。同一标签页内重新打开同一组文章的分享窗口可以撤销链接。刷新后如果要立即撤销该会话的全部链接，可退出登录。
 
+## 工作区搜索隐私与旧索引清理
+
+应用域名下的工作区共用静态入口。即使会话接口拒绝匿名访问，前端路由仍可返回 HTTP 200。入口 HTML 在脚本执行前声明 `noindex` 和 `nosnippet`，文章 API 通过 `X-Robots-Tag` 声明同样的限制。访问控制继续由登录和单独的阅读凭证负责。保留可抓取的登录入口，让搜索引擎能[看到防收录指令](https://developers.google.com/search/docs/crawling-indexing/block-indexing?hl=zh-cn)。
+
+1. 发布后检查 `/robots.txt` 返回纯文本，`/articles`、带分页的列表和单篇网址的原始 HTML 都有防收录标记。无痕访问只显示登录页。未登录请求文章列表、单篇和 Markdown 导出应返回 401。用测试文稿验证主动签发的链接可以匿名读取、撤销后返回 404。
+2. 由有权限的站点管理员在 [Google Search Console](https://support.google.com/webmasters/answer/9689846?hl=zh-Hans) 使用“暂时移除网址”。精确移除 `https://app.speechfolio.com/articles` 和已收录的带参数列表网址，详情使用前缀 `https://app.speechfolio.com/articles/`。尾部斜杠用于限定目录，不能覆盖列表本身。按 [Bing Webmaster Tools 指引](https://www.bing.com/webmasters/help/block-urls-264e560b) 分别处理 Bing 中存在的旧结果。
+3. 只提交工作区页面网址。不要提交正文、分享凭证或整个域名，不要撤销正常分享。临时移除后检查受理状态，待重新抓取后再核对索引和摘要。记录检查时间与结果，实际单篇网址仅存放在受限的本地清单中。
+
 ## 首次迁移
 
 1. 先停止自动部署定时器及 API/worker，备份整个数据库、本地媒体和当前部署。用 `pg_restore --file=/dev/null` 检查数据库备份可读。

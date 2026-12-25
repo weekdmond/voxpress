@@ -4,6 +4,7 @@ import json
 import re
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.robotparser import RobotFileParser
 
 import httpx
 from playwright.sync_api import expect, sync_playwright
@@ -213,6 +214,26 @@ class Audit:
 
     def base_flows(self):
         g = self.g
+        with self.test("文章列表、分页和详情在运行脚本前声明不收录"):
+            robots = self.context.request.get(self.url + "/robots.txt")
+            assert robots.ok and robots.headers["content-type"].startswith("text/plain")
+            policy = RobotFileParser()
+            policy.parse(robots.text().splitlines())
+            for path in (
+                "/articles",
+                "/articles?page=2",
+                "/articles/00000000-0000-4000-8000-000000000001",
+            ):
+                url = self.url + path
+                assert policy.can_fetch("Googlebot", url) and policy.can_fetch("bingbot", url)
+                response = self.context.request.get(url)
+                assert response.ok
+                rules = g.evaluate(
+                    """html => new DOMParser().parseFromString(html, "text/html")
+                        .head.querySelector('meta[name="robots"]')?.content""",
+                    response.text(),
+                )
+                assert rules and {"noindex", "nosnippet"} <= {s.strip() for s in rules.split(",")}
         with self.test("未登录拦截、错误密码和正确登录"):
             self.go("/")
             self.see("登录你的工作区")
