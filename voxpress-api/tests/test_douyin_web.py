@@ -71,6 +71,9 @@ class Page:
         self.responses = responses
 
     def on(self, event, handler):
+        if event == "requestfailed":
+            self.failed = handler
+            return
         assert event == "response"
         self.respond = handler
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,10 +14,37 @@ from voxpress.creator_refresh import start_creator_refresh_run
 from voxpress.db import get_session
 from voxpress.errors import ApiError
 from voxpress.models import SystemJobRun
-from voxpress.schemas import Page, SystemJobRunOut, SystemJobSummaryOut
+from voxpress.monitor import operations_monitor
+from voxpress.schemas import Page, SystemJobRunOut, SystemJobSummaryOut, TaskRerunOut
+from voxpress.task_recovery import recover
+from voxpress.task_store import emit_task_create
 from voxpress.system_job_store import SystemJobAlreadyRunning, recover_stale_system_job_runs
 
 router = APIRouter(prefix="/api/system-jobs", tags=["system-jobs"])
+
+
+class RecoverIn(BaseModel):
+    task_ids: list[UUID] = Field(min_length=1, max_length=50)
+    confirm_cost: Literal[True]
+    reviewed_ids: tuple[UUID, ...] = Field(default=(), max_length=50)
+
+
+@router.get("/monitor")
+async def monitor(
+    offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
+    s: AsyncSession = Depends(get_session),
+) -> dict:
+    return await operations_monitor(s, offset, limit)
+
+
+@router.post("/recover")
+async def recover_tasks(payload: RecoverIn, s: AsyncSession = Depends(get_session)) -> TaskRerunOut:
+    created, skipped = await recover(s, task_ids=payload.task_ids, reviewed_ids=payload.reviewed_ids)
+    await s.commit()
+    for task_id in created:
+        await emit_task_create(task_id)
+    return TaskRerunOut(requested=len(payload.task_ids), processed=len(created),
+                        task_ids=created, skipped_ids=skipped)
 
 
 def _local_now() -> datetime:

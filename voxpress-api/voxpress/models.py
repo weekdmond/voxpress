@@ -253,6 +253,7 @@ class Task(Base):
     rerun_of_task_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="SET NULL")
     )
+    failure_code: Mapped[str | None] = mapped_column(Text)
     asr_job: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     resume_from_stage: Mapped[str | None] = mapped_column(Text)
     stage: Mapped[str] = mapped_column(Text, nullable=False, default="download")

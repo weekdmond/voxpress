@@ -13,6 +13,7 @@ from voxpress.tenancy import require_tenant
 
 # Cap the local Chromium footprint across this process's tenants.
 _slots = asyncio.Semaphore(2)
+_QUEUE_TIMEOUT = 15
 _SLOT_DELAYS = (0, 0.25, 0.5, 1, 2, 2, 2)
 
 
@@ -29,6 +30,9 @@ async def _request(payload: dict) -> dict:
         try:
             try:
                 ready = await asyncio.wait_for(reader.readline(), 4)
+            except TimeoutError:
+                stage = "detail" if payload["mode"] == "video" else "profile"
+                raise ScrapeError(DouyinIssue(stage=stage, reason="browser_busy")) from None
             except ConnectionResetError:
                 continue
             if not ready:
@@ -52,10 +56,19 @@ async def _request(payload: dict) -> dict:
 async def read_page(mode: str, target: str, cookie: str, limit: int | None = 1) -> dict:
     require_tenant()
     stage = "detail" if mode == "video" else "profile"
-    timeout = 480 if limit is None else 65 if mode == "check" else 45
+    # The home page, deep link and response may take up to 12 + 15 + 24 s,
+    # before browser startup and the socket handshake.
+    timeout = 480 if limit is None else 65
     try:
-        async with asyncio.timeout(timeout), _slots:
-            payload = await _request(dict(mode=mode, target=target, cookie=cookie, limit=limit))
+        try:
+            await asyncio.wait_for(_slots.acquire(), _QUEUE_TIMEOUT)
+        except TimeoutError:
+            raise ScrapeError(DouyinIssue(stage=stage, reason="browser_busy")) from None
+        try:
+            async with asyncio.timeout(timeout):
+                payload = await _request(dict(mode=mode, target=target, cookie=cookie, limit=limit))
+        finally:
+            _slots.release()
         if not isinstance(payload, dict):
             raise ValueError("Unexpected browser response")
         if payload.get("issue"):

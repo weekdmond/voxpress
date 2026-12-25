@@ -18,6 +18,7 @@ from sqlalchemy.orm import aliased
 
 from voxpress.auth import session_is_valid
 from voxpress.db import get_session
+from voxpress.failures import needs_asr_review
 from voxpress.errors import CreatorStopped, InvalidUrl, TaskNotFound
 from voxpress.local_sources import is_local, local_stage
 from voxpress.models import Article, Creator, Task, TaskArtifact, TaskStageRun, Transcript, Video
@@ -34,6 +35,7 @@ from voxpress.schemas import (
     TaskSummaryOut,
 )
 from voxpress.sse import TaskEvent, TaskNotifications, subscribe_task_events
+from voxpress.task_recovery import already_continued, enqueue_rerun
 from voxpress.task_store import (
     ACTIVE_STATUSES,
     active_task_snapshot,
@@ -47,14 +49,6 @@ from voxpress.url_resolve import normalize_douyin_input
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 STREAM_SESSION_CHECK_SECONDS = 20
-
-RERUN_STAGE_PROGRESS = {
-    "download": 0,
-    "transcribe": 40,
-    "correct": 58,
-    "organize": 72,
-    "save": 92,
-}
 
 
 async def _creator_is_stopped(s: AsyncSession, creator_id: int | None) -> bool:
@@ -351,8 +345,8 @@ async def _resolve_rerun_stage(s: AsyncSession, task: Task, mode: str) -> str | 
     if not task.video_id:
         return "download"
     if task.stage == "transcribe":
-        if task.asr_job and not task.asr_job.get("id"):
-            return None  # Unknown POST outcome or already transferred to another task.
+        if needs_asr_review(task):
+            return None
         return "transcribe"
     if task.stage == "correct":
         return "correct" if transcript_exists else "download"
@@ -609,33 +603,10 @@ async def rerun_tasks(payload: TaskRerunIn, s: AsyncSession = Depends(get_sessio
         if rerun_stage is None:
             skipped.append(task_id)
             continue
-        next_task = await _create_task(
-            s,
-            source_url=task.source_url,
-            title_guess=task.title_guess,
-            creator_id=task.creator_id,
-            video_id=task.video_id,
-            trigger_kind="rerun",
-            rerun_of_task_id=task.id,
-            resume_from_stage=rerun_stage,
-            stage=rerun_stage,
-            progress=RERUN_STAGE_PROGRESS[rerun_stage],
-            detail=(
-                "等待重跑 · 从整理开始"
-                if payload.mode == "organize"
-                else "等待重跑 · 从失败步骤继续"
-                if payload.mode == "resume"
-                else "等待重跑 · 全链路"
-            ),
-        )
-        if rerun_stage == "transcribe" and task.asr_job:
-            next_task.asr_job = task.asr_job
-            task.asr_job = {"continued_by": str(next_task.id)}
-            next_task.detail = "等待续查已提交的百炼任务"
-        if rerun_stage == "save":
-            artifact = await s.get(TaskArtifact, task.id)
-            if artifact and artifact.organized:
-                s.add(TaskArtifact(task_id=next_task.id, organized=artifact.organized))
+        if payload.mode == "resume" and await already_continued(s, task):
+            skipped.append(task_id)
+            continue
+        next_task = await enqueue_rerun(s, task, rerun_stage, payload.mode)
         created.append(next_task.id)
     await s.commit()
     for task_id in created:

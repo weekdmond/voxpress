@@ -23,11 +23,13 @@ import type {
   TaskStatus,
   TaskSummary,
 } from '@/types/api';
+import { OperationsMonitor } from './OperationsMonitor';
 import s from './Tasks.module.css';
 
-const SCOPE_TABS: { key: 'content' | 'system'; label: string }[] = [
+const SCOPE_TABS: { key: 'content' | 'system' | 'monitor'; label: string }[] = [
   { key: 'content', label: '内容任务' },
   { key: 'system', label: '系统任务' },
+  { key: 'monitor', label: '运行监控' },
 ];
 
 const CONTENT_STATUS_TABS: { key: string; label: string }[] = [
@@ -257,6 +259,43 @@ function Dropdown({ id, k, value, label, options, openId, setOpenId, onSelect }:
 
 export function TasksPage() {
   const [sp, setSp] = useSearchParams();
+  const scope = sp.get('scope') || 'content';
+  return (
+    <Page>
+      <PageHead
+        title="任务"
+        meta={
+          <span>
+            {scope === 'monitor' ? '来源同步、任务结果与费用' : scope === 'system' ? '系统定时任务记录 · 按开始时间倒序' : '全部任务链记录 · 按开始时间倒序'}
+          </span>
+        }
+      />
+
+      <div className={s.scopeTabs}>
+        {SCOPE_TABS.map((item) => (
+          <button
+            key={item.key}
+            className={[s.scopeTab, scope === item.key ? s.scopeTabOn : ''].join(' ')}
+            aria-pressed={scope === item.key}
+            onClick={() => {
+              const next = new URLSearchParams(sp);
+              for (const key of ['tab', 'model', 'stage', 'q', 'page', 'task']) next.delete(key);
+              next.set('scope', item.key);
+              setSp(next, { replace: true });
+            }}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {scope === 'monitor' ? <OperationsMonitor /> : <TaskLists />}
+    </Page>
+  );
+}
+
+function TaskLists() {
+  const [sp, setSp] = useSearchParams();
   const qc = useQueryClient();
   const subscribeTasks = useTaskSubscription();
 
@@ -456,8 +495,12 @@ export function TasksPage() {
   const rerunOne = useMutation({
     mutationFn: ({ id, mode }: { id: string; mode: string }) =>
       api.post<TaskRerunResult>('/api/tasks/rerun', { task_ids: [id], mode }),
-    onSuccess: (_r, vars) => {
-      toast.success(`已触发 ${vars.mode} 重跑`);
+    onSuccess: (result) => {
+      if (!result.processed) {
+        toast.info('任务状态已变化或需要人工核对，请刷新后查看运行监控');
+        return;
+      }
+      toast.success('已加入重跑队列');
       setDrawerId(null);
       qc.invalidateQueries({ queryKey: ['tasks'] });
     },
@@ -527,36 +570,7 @@ export function TasksPage() {
   const pagerShown = isSystem ? systemTotalPages > 1 : totalPages > 1;
 
   return (
-    <Page>
-      <PageHead
-        title="任务"
-        meta={
-          <span>
-            {isSystem ? '系统定时任务记录 · 按开始时间倒序' : '全部任务链记录 · 按开始时间倒序'}
-          </span>
-        }
-      />
-
-      <div className={s.scopeTabs}>
-        {SCOPE_TABS.map((item) => (
-          <button
-            key={item.key}
-            className={[s.scopeTab, scope === item.key ? s.scopeTabOn : ''].join(' ')}
-            onClick={() =>
-              setFilter({
-                scope: item.key,
-                tab: null,
-                model: null,
-                stage: null,
-                q: null,
-              })
-            }
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
-
+    <>
       <div className={s.headActions} style={{ justifyContent: 'flex-end', marginTop: -12 }}>
         {isSystem ? (
           <button
@@ -1054,7 +1068,7 @@ export function TasksPage() {
           onCancel={(id) => cancelOne.mutate(id)}
         />
       ) : null}
-    </Page>
+    </>
   );
 }
 

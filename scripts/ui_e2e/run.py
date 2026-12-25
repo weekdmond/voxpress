@@ -205,7 +205,36 @@ async def bootstrap():
         is_admin=True,
         must_change_password=False,
     )
+    await seed_recovery(await auth.provision_user(
+        "reviewer", "恢复测试", os.environ["UI_PASSWORD"], must_change_password=False
+    ))
     await engine.dispose()
+
+
+async def seed_recovery(tenant):
+    from voxpress.db import session_scope
+    from voxpress.models import Creator, Task, Video
+    from voxpress.tenancy import tenant_scope
+
+    with tenant_scope(tenant):
+        async with session_scope() as s:
+            creator = Creator(platform="youtube", external_id="lab", handle="@lab", name="光谱课堂")
+            s.add(creator)
+            await s.flush()
+            for index, error in enumerate([
+                "Requested format is not available", "SUCCESS_WITH_NO_VALID_FRAGMENT",
+            ], 1):
+                video = Video(
+                    id=f"youtube:LabVideo00{index}", creator_id=creator.id, title=f"恢复样本{index}",
+                    source_url=f"https://www.youtube.com/watch?v=LabVideo00{index}", duration_sec=45,
+                )
+                s.add(video)
+                await s.flush()
+                s.add(Task(
+                    video_id=video.id, creator_id=creator.id, source_url=video.source_url,
+                    title_guess=video.title, trigger_kind="auto", status="failed",
+                    stage="transcribe", error=error, cost_pending=index == 1,
+                ))
 
 
 def server():

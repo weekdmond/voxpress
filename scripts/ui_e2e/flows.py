@@ -848,14 +848,15 @@ class Audit:
             self.go("/account")
             self.btn("退出登录").click()
             self.login()
-            self.btn("停用").click()
-            expect(self.btn("启用")).to_be_visible()
+            editor = g.locator("small").filter(has_text=re.compile("^editor ·")).locator("../..")
+            editor.get_by_role("button", name="停用").click()
+            expect(editor.get_by_role("button", name="启用")).to_be_visible()
             self.btn("退出登录").click()
             self.login("editor", changed)
             self.see("账号或密码不正确")
             self.login()
-            self.btn("启用").click()
-            expect(self.btn("停用")).to_be_visible()
+            editor.get_by_role("button", name="启用").click()
+            expect(editor.get_by_role("button", name="停用")).to_be_visible()
         with self.test("返回管理员工作区仍能访问原始资料"):
             self.go(self.article)
             self.see("长镜头示范")
@@ -1191,6 +1192,35 @@ class Audit:
             self.see("登录你的工作区")
             expect(g.locator("body")).not_to_contain_text("长镜头示范")
 
+    def recovery(self):
+        g = self.g
+        with self.test("运行监控区分需核查与可续跑的历史任务"):
+            self.go("/tasks")
+            self.login("reviewer")
+            self.btn("运行监控").click()
+            self.see("未完成的自动转译 · 2")
+            self.see("未识别到有效语音")
+            self.see("费用待核")
+            expect(g.get_by_label("选择恢复样本2")).to_be_disabled()
+            self.shot("monitor")
+            g.set_viewport_size({"width": 390, "height": 844})
+            self.shot("monitor-narrow")
+            assert g.evaluate("document.documentElement.scrollWidth") <= 391
+            g.set_viewport_size({"width": 1440, "height": 900})
+        with self.test("确认费用前可取消，批量续跑跳过需核查视频"):
+            g.get_by_label("全选本页可续跑项 (1)").check()
+            self.btn("续跑所选 (1)").click()
+            self.see("请先核对原模型调用及账单")
+            self.btn("取消").click()
+            self.btn("续跑所选 (1)").click()
+            with g.expect_response("**/api/system-jobs/recover") as result:
+                self.btn("已核对，确认续跑").click()
+            assert result.value.ok and result.value.json()["processed"] == 1
+            self.see("未完成的自动转译 · 1")
+            self.see("恢复样本2")
+            expect(self.btn("续跑所选 (0)")).to_be_disabled()
+            assert sum(path.endswith("/recover") for _, path, _ in self.requests) == 1
+
     def layout(self):
         g = self.g
         paths = {
@@ -1202,6 +1232,7 @@ class Audit:
             "articles": "/articles",
             "article": self.article,
             "tasks": "/tasks",
+            "monitor": "/tasks?scope=monitor",
             "account": "/account",
             "settings": "/settings",
         }
@@ -1227,7 +1258,7 @@ class Audit:
             for m in matrix
             if m["width"] > m["viewport"] + 1 or m["chars"] < 10 or m["nav"] != 6
         ]
-        self.log("10 路由 × 6 宽度导航、正文与页面级横向溢出", not bad, ",".join(bad))
+        self.log("11 路由 × 6 宽度导航、正文与页面级横向溢出", not bad, ",".join(bad))
 
     def cross_browser(self):
         g = self.g
@@ -1300,6 +1331,7 @@ def suite(url, password, out):
                         run.layout()
                         run.usability()
                         run.p1_regressions()
+                        run.recovery()
                     else:
                         run.cross_browser()
                     run.log(

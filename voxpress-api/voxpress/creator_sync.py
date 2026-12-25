@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from voxpress.auto_tasks import create_auto_tasks_for_videos
 from voxpress.config import settings
 from voxpress.db import session_scope
+from voxpress.failures import TRANSIENT_DOWNLOAD, douyin_category
 from voxpress.models import Article, Creator, SettingEntry, Task, Video
 from voxpress.pipeline.douyin_scraper import ScrapeError, ScrapedCreator, ScrapedUserPage, ScrapedVideo, scrape_user_page
 from voxpress.task_store import emit_task_create
@@ -28,12 +30,23 @@ class CreatorRefreshSummary:
     auto_tasks: int = 0
     failures: list[dict[str, object]] = field(default_factory=list)
     skipped_details: list[dict[str, object]] = field(default_factory=list)
+    platform_totals: dict[str, int] = field(default_factory=dict)
+    refreshed_ids: list[int] = field(default_factory=list)
+    compensated: int = 0
 
     def result(self) -> dict[str, object]:
-        return {
-            "failures": self.failures,
-            "skipped": self.skipped_details,
-        }
+        result = {"failures": self.failures, "skipped": self.skipped_details}
+        if not self.platform_totals:
+            return result
+        platforms = {}
+        for platform, total in self.platform_totals.items():
+            failed = sum(item["platform"] == platform for item in self.failures)
+            skipped = sum(item["platform"] == platform for item in self.skipped_details)
+            platforms[platform] = {
+                "total": total, "failed": failed, "skipped": skipped,
+                "refreshed": total - failed - skipped,
+            }
+        return {**result, "platforms": platforms, "compensated": self.compensated}
 
 
 async def load_cookie_text(s: AsyncSession) -> str | None:
@@ -71,6 +84,17 @@ async def upsert_scraped_page(
     return creator
 
 
+async def _fetch_for_refresh(sec_uid: str, cookie: str, limit: int) -> ScrapedUserPage:
+    # Retry only before a page is returned. A partial page must be applied once.
+    try:
+        return await fetch_creator_page(sec_uid, cookie_text=cookie, max_videos=limit)
+    except ScrapeError as exc:
+        if not exc.issue or douyin_category(exc.issue) not in TRANSIENT_DOWNLOAD:
+            raise
+    await asyncio.sleep(2)
+    return await fetch_creator_page(sec_uid, cookie_text=cookie, max_videos=limit)
+
+
 async def refresh_all_creators(*, max_videos: int) -> CreatorRefreshSummary:
     async with session_scope() as s:
         cookie_text = await load_cookie_text(s)
@@ -102,22 +126,14 @@ async def refresh_all_creators(*, max_videos: int) -> CreatorRefreshSummary:
         for row in youtube_rows_all
         if row.processing_stopped_at is not None
     ]
-    if total == 0:
-        return CreatorRefreshSummary(total=0, refreshed=0, failed=0, skipped=0)
+    platform_totals = {"douyin": len(douyin_rows_all), "youtube": len(youtube_rows_all)}
+    refreshed_ids: list[int] = []
     if douyin_rows and (not cookie_text or not cookie_text.strip()):
         logger.warning("creator refresh skipped: missing Douyin cookie")
         skipped_details.extend(
             _creator_result_item("douyin", row, reason="缺少抖音 Cookie，已跳过")
             for row in douyin_rows
         )
-        if not youtube_rows:
-            return CreatorRefreshSummary(
-                total=total,
-                refreshed=0,
-                failed=0,
-                skipped=total,
-                skipped_details=skipped_details,
-            )
 
     refreshed = 0
     failed = 0
@@ -131,37 +147,36 @@ async def refresh_all_creators(*, max_videos: int) -> CreatorRefreshSummary:
         if not cookie_text or not cookie_text.strip():
             continue
         try:
-            page = await fetch_creator_page(sec_uid, cookie_text=cookie_text, max_videos=max_videos)
-        except ScrapeError as e:
-            message = str(e)
-            if e.issue and e.issue.reason in {"auth_required", "rate_limited"}:
-                logger.warning("Douyin refresh stopped: %s", message)
-                failures.extend(
-                    _creator_result_item("douyin", pending, error=message)
-                    for pending in douyin_rows[index:]
-                )
-                failed += len(douyin_rows) - index
-                break
-            failed += 1
-            failures.append(_creator_result_item("douyin", row, error=message))
-            logger.warning(
-                "creator refresh failed for creator_id=%s sec_uid=%s: %s",
-                creator_id,
-                sec_uid,
-                message,
-            )
-            continue
+            page = await _fetch_for_refresh(sec_uid, cookie_text, max_videos)
+        except ScrapeError as exc:
+            issue = exc.issue
+            message = str(exc)
+        else:
+            task_ids = await _upsert_page_and_create_auto_tasks(page)
+            auto_tasks += len(task_ids)
+            for task_id in task_ids:
+                await emit_task_create(task_id)
+            if page.complete:
+                refreshed += 1
+                refreshed_ids.append(creator_id)
+                continue
+            issue = page.issue
+            message = issue.message if issue else "抖音作品列表不完整"
 
-        task_ids = await _upsert_page_and_create_auto_tasks(page)
-        auto_tasks += len(task_ids)
-        for task_id in task_ids:
-            await emit_task_create(task_id)
-        if not page.complete:
-            failed += 1
-            message = page.issue.message if page.issue else "抖音作品列表不完整"
-            failures.append(_creator_result_item("douyin", row, error=message))
-            continue
-        refreshed += 1
+        category = douyin_category(issue) if issue else "incomplete"
+        logger.warning("Douyin refresh failed for creator_id=%s: %s", creator_id, message)
+        failed += 1
+        failures.append(_creator_result_item("douyin", row, error=message, category=category))
+        if category in {"login", "limited", "verification"}:
+            # A shared account restriction can also arrive on a later page.
+            # Remaining creators weren't contacted. Do not count them as failures.
+            remaining = douyin_rows[index+1:]
+            skipped += len(remaining)
+            skipped_details.extend(
+                _creator_result_item("douyin", pending, reason="本轮抖音同步已暂停")
+                for pending in remaining
+            )
+            break
 
     if youtube_rows:
         from voxpress.youtube_sync import refresh_youtube_channel_by_id
@@ -188,8 +203,11 @@ async def refresh_all_creators(*, max_videos: int) -> CreatorRefreshSummary:
                 continue
             auto_tasks += len(task_ids)
             refreshed += 1
+            refreshed_ids.append(creator_id)
 
     return CreatorRefreshSummary(
+        platform_totals=platform_totals,
+        refreshed_ids=refreshed_ids,
         total=total,
         refreshed=refreshed,
         failed=failed,
@@ -224,6 +242,7 @@ def _creator_result_item(
     *,
     error: str | None = None,
     reason: str | None = None,
+    category: str | None = None,
 ) -> dict[str, object]:
     item: dict[str, object] = {
         "creator_id": getattr(row, "id"),
@@ -235,6 +254,8 @@ def _creator_result_item(
         item["error"] = error
     if reason:
         item["reason"] = reason
+    if category:
+        item["category"] = category
     return item
 
 

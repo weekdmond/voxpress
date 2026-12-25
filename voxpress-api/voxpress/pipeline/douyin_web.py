@@ -125,7 +125,7 @@ def _issue(stage, reason, status=None):
 
 
 def _denied(stage, status):
-    reason = {401: "auth_required", 403: "access_denied", 429: "rate_limited"}.get(
+    reason = {401: "auth_required", 403: "access_denied", 408: "timeout", 429: "rate_limited", 504: "timeout"}.get(
         status, "unavailable"
     )
     return _issue(stage, reason, status)
@@ -155,6 +155,14 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
         if stage and response.request.method == "GET" and not responses.full():
             responses.put_nowait((stage, response))
 
+    failed_requests = set()
+
+    def failed(request):
+        stage = _endpoint(request.url, mode, target)
+        if stage and request.method == "GET" and request.failure != "net::ERR_ABORTED":
+            failed_requests.add(stage)
+
+    page.on("requestfailed", failed)
     page.on("response", receive)
     logged_in = mode != "check"
     user = None
@@ -257,7 +265,8 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
                 continue
             stage = "profile" if not user else "posts"
     except (TimeoutError, BrowserTimeout):
-        issue = _issue(stage, "login_unconfirmed" if stage == "login" else "timeout")
+        reason = "login_unconfirmed" if stage == "login" else "timeout"
+        issue = _issue(stage, "network" if stage in failed_requests else reason)
         try:
             if await page.get_by_text(
                 re.compile("请完成安全验证|请完成验证|请验证后继续")
@@ -265,7 +274,9 @@ async def _read(page, mode: str, target: str, limit: int | None) -> dict:
                 issue = _issue(stage, "verification_required")
         except Error:
             pass
-    except (Error, ValueError, KeyError, TypeError, AttributeError):
+    except Error as exc:
+        issue = _issue(stage, "network" if "net::ERR_" in str(exc) else "incomplete")
+    except (ValueError, KeyError, TypeError, AttributeError):
         issue = _issue(stage, "incomplete")
     return {"user": user, "aweme_list": list(videos.values()), "has_more": more, "issue": issue}
 
@@ -308,6 +319,7 @@ async def browse(request: dict, *, isolated: bool = False) -> dict:
                 await context.add_cookies(cookies)
                 # Start a first-party session before navigating to a deep link.
                 home = await context.new_page()
+                stage = "login"
                 response = await home.goto(BASE + "/", wait_until="domcontentloaded", timeout=12000)
                 if response and response.status >= 400:
                     return {"issue": _denied("login", response.status)}
@@ -320,8 +332,9 @@ async def browse(request: dict, *, isolated: bool = False) -> dict:
                 await browser.close()
     except BrowserTimeout:
         return {"issue": _issue(stage, "timeout")}
-    except (OSError, Error):
-        return {"issue": _issue(stage, "browser_unavailable")}
+    except (OSError, Error) as exc:
+        reason = "network" if "net::ERR_" in str(exc) else "browser_unavailable"
+        return {"issue": _issue(stage, reason)}
     except (ValueError, TypeError, KeyError):
         return {"issue": _issue(stage, "incomplete")}
 

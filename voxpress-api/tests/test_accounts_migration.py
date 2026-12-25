@@ -151,14 +151,14 @@ async def test_legacy_adoption_and_future_migrations(tmp_path, monkeypatch):
                         SELECT count(*) FROM information_schema.columns WHERE table_schema=:schema
                         AND (table_name, column_name) IN (
                           ('creators', 'asr_terms'), ('transcripts', 'asr_timeline'),
-                          ('tasks', 'asr_job'), ('task_stage_runs', 'asr_provider_id')
+                          ('tasks', 'failure_code'), ('tasks', 'asr_job'), ('task_stage_runs', 'asr_provider_id')
                         )
                     """),
                     {"schema": current},
-                ) == 4
+                ) == 5
                 assert (
                     await conn.scalar(text(f'SELECT version_num FROM "{current}".alembic_version'))
-                    == "d3f8a1b64207"
+                    == "e471cf264b38"
                 )
                 assert (
                     await conn.scalar(

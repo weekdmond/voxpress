@@ -711,3 +711,69 @@ async def test_resumed_cleanup_refuses_foreign_temporary_keys(audio, storage):
         job["temp_key"] = object_key_prefix() + "youtube/audio/archive.wav"
         await asr_audio.discard_staged_audio(job, BEIJING)
     assert not storage.deletes
+
+
+@pytest.mark.parametrize("poll_failed", [True, False])
+async def test_auto_recovery_reuses_job_or_archive(
+    accounts, modern, storage, monkeypatch, poll_failed
+):
+    """End-to-end accounting through the real worker and a simulated provider."""
+    from datetime import datetime, timedelta, timezone
+
+    from voxpress.task_recovery import compensate_failures
+
+    monkeypatch.setattr(settings, "task_max_stage_attempts", 1)
+    monkeypatch.setattr(settings, "creator_auto_task_enabled", True)
+    modern.polls.extend(
+        [
+            httpx.ReadTimeout("lost")
+            if poll_failed
+            else {"task_status": "FAILED", "code": "FILE_DOWNLOAD_FAILED"},
+            SUCCESS,
+        ]
+    )
+    with tenant_scope(accounts["alice"]):
+        async with session_scope() as s:
+            task = await s.get(Task, accounts["ids"]["alice"][1])
+            original = await s.get(Video, task.video_id)
+            task.video_id = "archive-test"
+            task.trigger_kind = "auto"
+            s.add(
+                Video(
+                    id=task.video_id,
+                    creator_id=1,
+                    title="archive",
+                    source_url=original.source_url,
+                    duration_sec=80,
+                    audio_object_key=original.audio_object_key,
+                )
+            )
+        old = await claim_and_run()
+        assert old.status == "failed"
+        async with session_scope() as s:
+            (await s.get(Task, old.id)).finished_at = datetime.now(timezone.utc) - timedelta(
+                hours=1
+            )
+        if poll_failed:
+            assert await compensate_failures([1]) == 1
+            monkeypatch.setattr(
+                worker.runner, "prepare_audio", AsyncMock(side_effect=AssertionError)
+            )
+        else:
+            assert await compensate_failures([1]) == 0
+            response = await accounts["a"].post(
+                "/api/system-jobs/recover",
+                json={
+                    "task_ids": [str(old.id)],
+                    "confirm_cost": True,
+                },
+            )
+            assert response.json()["processed"] == 1
+        new = await claim_and_run()
+        assert new.stage == "correct" and new.rerun_of_task_id == old.id
+        async with session_scope() as s:
+            old = await s.get(Task, old.id)
+            assert not old.cost_pending and not new.cost_pending
+            assert old.total_tokens + new.total_tokens == 913
+        assert len(modern.posts) == (1 if poll_failed else 2)
+        assert storage.deletes == storage.uploads

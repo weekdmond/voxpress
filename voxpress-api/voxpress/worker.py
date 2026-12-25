@@ -11,6 +11,8 @@ from uuid import UUID
 import httpx
 
 from voxpress.config import settings
+from voxpress.douyin_access import ScrapeError
+from voxpress.failures import TRANSIENT_DOWNLOAD, douyin_category
 from voxpress.creator_refresh import CreatorRefreshScheduler
 from voxpress.auth import active_tenants, prune_auth_history
 from voxpress.tenancy import attempt_media_scope, tenant_scope, require_tenant
@@ -332,17 +334,29 @@ async def _run_claimed_task(stage: str, task_id: UUID, lease_owner: str) -> None
         logger.info("task %s canceled because creator is stopped", task_id)
     except Exception as exc:  # noqa: BLE001
         logger.exception("task %s failed at stage %s", task_id, stage)
-        # Never replay a model submission on transport errors or timeouts.
-        retryable = (
-            stage == "download" and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
-        ) or (
-            stage == "transcribe" and (
-                isinstance(exc, ResumeAsr) or isinstance(exc, AsrJobFailed) and exc.retryable
-            )
-        )
+        code, retryable = _failure_policy(stage, exc)
         await mark_task_failed(
-            task_id, lease_owner=lease_owner, error=str(exc), retryable=retryable
+            task_id, lease_owner=lease_owner, error=str(exc) or type(exc).__name__,
+            retryable=retryable, failure_code=code,
         )
+
+
+def _failure_policy(stage: str, exc: Exception) -> tuple[str | None, bool]:
+    # Unstructured messages are for display only. Never replay an ambiguous POST.
+    if isinstance(exc, ScrapeError) and exc.issue:
+        code = douyin_category(exc.issue)
+        return code, stage == "download" and code in TRANSIENT_DOWNLOAD
+    if stage == "download":
+        if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+            return "timeout", True
+        if isinstance(exc, httpx.NetworkError):
+            return "network", True
+    if stage == "transcribe":
+        if isinstance(exc, ResumeAsr):
+            return ("model_timeout" if "超时" in str(exc) else "poll"), True
+        if isinstance(exc, AsrJobFailed):
+            return exc.category, exc.retryable
+    return None, False
 
 
 async def _run_with_origin(stage, claimed):

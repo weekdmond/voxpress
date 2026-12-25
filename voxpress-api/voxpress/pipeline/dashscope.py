@@ -32,6 +32,7 @@ from voxpress.prompts import (
 )
 from voxpress.runtime_settings import asr_oss_region, load_dashscope_runtime_settings
 from voxpress.task_metrics import asr_usage, llm_usage_from_dashscope, merge_usage, report_usage
+from voxpress.failures import ASR_DOWNLOAD_ERRORS, asr_category
 from voxpress.task_store import accept_asr_job, begin_asr_job, settle_asr_job
 from voxpress.topic_taxonomy import (
     clean_article_keywords,
@@ -350,9 +351,15 @@ class AsrJobFailed(DashScopeError):
             "FILE_DOWNLOAD_FAILED": "百炼未能下载转写音频",
             "CONTENT_LENGTH_CHECK_FAILED": "百炼未能完整读取转写音频",
         }
-        self.retryable = code in reasons
+        self.category = asr_category(code)
+        self.retryable = code in ASR_DOWNLOAD_ERRORS
+        message = reasons.get(code) or {
+            "no_speech": "百炼未识别到有效语音，请试听原音频并检查语言设置",
+            "invalid_audio": "音频损坏或格式不支持，请检查文件并重新获取音频",
+            "model_timeout": "百炼转写任务超时，请核对原任务状态后再试",
+        }.get(self.category, "百炼转写失败")
         label = code if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code) else "UNKNOWN"
-        super().__init__(f"{reasons.get(code, '百炼转写失败')}（{label}）")
+        super().__init__(f"{message}（{label}）")
 
 
 class ResumeAsr(DashScopeError):

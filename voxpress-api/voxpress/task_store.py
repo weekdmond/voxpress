@@ -11,6 +11,7 @@ from sqlalchemy import and_, func, or_, select
 
 from voxpress.config import settings
 from voxpress.db import session_scope
+from voxpress.failures import needs_asr_review
 from voxpress.models import Article, Creator, Task, TaskArtifact, TaskStageRun, Transcript, Video
 from voxpress.schemas import first_grapheme
 from voxpress.sse import publish_task_event
@@ -641,6 +642,7 @@ async def mark_task_failed(
     lease_owner: str,
     error: str,
     retryable: bool = False,
+    failure_code: str | None = None,
 ) -> bool:
     async with session_scope() as s:
         try:
@@ -648,8 +650,12 @@ async def mark_task_failed(
         except LeaseLost:
             return False
         await _interrupt(s, task, error)
+        if task.stage == "transcribe" and failure_code in {"model_timeout", "poll"}:
+            retryable = retryable and bool(task.asr_job and task.asr_job.get("id"))
         if retryable and task.attempt_count < settings.task_max_stage_attempts:
             delay = min(60, 2**task.attempt_count)
+            if task.stage == "download" and failure_code:
+                delay = min(600, 30 * 2 ** (task.attempt_count - 1))
             task.status = "queued"
             task.run_after = await _db_now(s) + timedelta(seconds=delay)
             if task.stage == "transcribe":
@@ -659,10 +665,11 @@ async def mark_task_failed(
                     f"（第 {task.attempt_count + 1}/{settings.task_max_stage_attempts} 次）"
                 )
             else:
-                task.detail = f"连接失败，{delay} 秒后重试"
+                task.detail = f"下载暂时失败，{delay} 秒后重试（第 {task.attempt_count + 1}/{settings.task_max_stage_attempts} 次）"
         else:
             task.status = "failed"
             task.error = error
+            task.failure_code = failure_code
             task.finished_at = _now()
             task.elapsed_ms = _elapsed_ms(task)
         _release(task)
@@ -719,9 +726,7 @@ async def available_rerun_modes(task_id: UUID | str, *, session=None) -> dict[st
             ) is not None or (
                 await s.scalar(select(Transcript.video_id).where(Transcript.video_id == task.video_id).limit(1))
             ) is not None
-        can_resume = task.status in {"failed", "canceled"} and not (
-            task.stage == "transcribe" and task.asr_job and not task.asr_job.get("id")
-        )
+        can_resume = task.status in {"failed", "canceled"} and not needs_asr_review(task)
         can_organize = bool(task.status in {"done", "failed", "canceled"} and task.video_id and transcript_exists)
         can_full = task.status in {"done", "failed", "canceled"}
         return {"resume": can_resume, "organize": can_organize, "full": can_full}

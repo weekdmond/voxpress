@@ -1,0 +1,56 @@
+.monitor {
+  display: grid;
+  gap: 14px;
+  font-size: 13px;
+  color: var(--vp-ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.heading, .row, .pager, .select {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.heading { color: var(--vp-ink-3); flex-wrap: wrap; }
+.monitor section, .metrics, .warning {
+  padding: 16px 18px;
+  border: 1px solid var(--vp-line);
+  border-radius: var(--vp-radius-lg);
+  background: var(--vp-panel);
+  box-shadow: var(--vp-shadow-sm);
+  min-width: 0;
+}
+.metrics, .panels { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.metrics { gap: 1px; padding: 0; overflow: hidden; background: var(--vp-line); }
+.metrics > div { padding: 14px 18px; background: var(--vp-panel); color: var(--vp-ink-3); font-size: 12px; }
+.metrics strong { display: block; margin: 5px 0; font-size: 24px; color: var(--vp-ink); }
+.monitor h3 { margin: 0; font-size: 14px; color: var(--vp-ink); }
+.monitor small { display: block; margin-top: 6px; color: var(--vp-ink-3); font-size: 12px; }
+.warning { display: flex; flex-wrap: wrap; gap: 8px 24px; border-left: 3px solid var(--vp-warn); }
+.panels { gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.row { padding: 8px 0; border-bottom: 1px solid var(--vp-line-2); overflow-wrap: anywhere; }
+.row:last-child { border: 0; }
+.row meter { width: 25%; margin-left: auto; height: 6px; border: 0; background: var(--vp-line); border-radius: 4px; }
+.row meter::-webkit-meter-bar { background: var(--vp-line); border: 0; }
+.row meter::-webkit-meter-optimum-value { background: var(--vp-accent-2); }
+.row meter::-moz-meter-bar { background: var(--vp-accent-2); }
+.select { justify-content: start; padding: 14px 0 10px; color: var(--vp-ink-3); }
+.monitor input { accent-color: var(--vp-accent-2); width: 16px; height: 16px; margin: 0; }
+.item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 2fr) minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 14px 0;
+  border-top: 1px solid var(--vp-line);
+  overflow-wrap: anywhere;
+}
+.item a { font-weight: 600; color: var(--vp-ink); text-decoration: none; }
+.item a:hover { color: var(--vp-accent-2); text-decoration: underline; }
+.pager { justify-content: end; padding-top: 10px; }
+@media (max-width: 1000px) {
+  .panels { grid-template-columns: minmax(0, 1fr); }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .item { grid-template-columns: 16px minmax(0, 1fr); }
+  .item div { grid-column: 2; }
+}

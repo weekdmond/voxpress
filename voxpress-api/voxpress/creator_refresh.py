@@ -7,6 +7,7 @@ from uuid import UUID
 
 from voxpress.config import settings
 from voxpress.creator_sync import refresh_all_creators
+from voxpress.task_recovery import compensate_failures
 from voxpress.system_job_store import (
     SystemJobAlreadyRunning,
     finish_system_job_run,
@@ -21,7 +22,7 @@ _background_runs: set[asyncio.Task[None]] = set()
 
 def _job_scope() -> tuple[int, str]:
     recent_count = settings.creator_refresh_recent_count
-    return recent_count, f"抖音来源库 · 最近 {recent_count} 条作品"
+    return recent_count, f"抖音与 YouTube · 最近 {recent_count} 条作品"
 
 
 def _job_detail(trigger_kind: str) -> str:
@@ -30,10 +31,12 @@ def _job_detail(trigger_kind: str) -> str:
     return f"每 {settings.creator_refresh_interval_hours} 小时刷新一次"
 
 
-async def _execute_run(run_id: UUID, *, recent_count: int) -> None:
+async def _execute_run(run_id: UUID, *, recent_count: int, scheduled: bool) -> None:
     try:
         async with system_job_heartbeat(run_id):
             summary = await refresh_all_creators(max_videos=recent_count)
+            if scheduled:
+                summary.compensated = await compensate_failures(summary.refreshed_ids)
         status = "done"
         if summary.skipped >= summary.total and summary.total > 0:
             status = "skipped"
@@ -43,7 +46,7 @@ async def _execute_run(run_id: UUID, *, recent_count: int) -> None:
             f"刷新 {summary.refreshed}/{summary.total} 个来源"
             f" · 失败 {summary.failed}"
             f" · 跳过 {summary.skipped}"
-            f" · 自动转译 {summary.auto_tasks}"
+            f" · 自动转译 {summary.auto_tasks} · 补偿 {summary.compensated}"
         )
         await finish_system_job_run(
             run_id,
@@ -92,13 +95,13 @@ async def start_creator_refresh_run(*, trigger_kind: str = "scheduled", backgrou
     )
     if background:
         task = asyncio.create_task(
-            _execute_run(run_id, recent_count=recent_count),
+            _execute_run(run_id, recent_count=recent_count, scheduled=trigger_kind == "scheduled"),
             name=f"creator-refresh:{run_id}",
         )
         _background_runs.add(task)
         task.add_done_callback(_background_runs.discard)
         return run_id
-    await _execute_run(run_id, recent_count=recent_count)
+    await _execute_run(run_id, recent_count=recent_count, scheduled=trigger_kind == "scheduled")
     return run_id
 
 
